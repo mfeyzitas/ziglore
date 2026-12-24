@@ -93,7 +93,7 @@ pub const StdIndex = struct {
         return found;
     }
 
-    /// Returns up to `limit` declarations, best first.
+    /// Returns up to `limit` different declarations, best first, each under its best name.
     ///
     /// Each word of the query adds its rarity times how well it matches a declaration.
     /// So a word such as "to" or `std`, which matches almost everywhere, adds almost
@@ -129,7 +129,16 @@ pub const StdIndex = struct {
                 return mem.lessThan(u8, a.entry.name, b.entry.name);
             }
         }.better);
-        return matches.items[0..@min(limit, matches.items.len)];
+        // A second name for the same declaration would only take a place of the limit.
+        var different: std.ArrayList(Match) = .empty;
+        next: for (matches.items) |candidate| {
+            if (different.items.len == limit) break;
+            for (different.items) |better| {
+                if (better.entry.decl.target == candidate.entry.decl.target) continue :next;
+            }
+            try different.append(arena, candidate);
+        }
+        return different.items;
     }
 };
 
@@ -854,6 +863,10 @@ test "writeDecl" {
 /// A library in which several declarations compete for the same query.
 const SearchLoader = struct {
     const source =
+        \\pub const list = struct {
+        \\    pub const add = List.add;
+        \\    pub const Reexport = names.Original;
+        \\};
         \\pub const heap = struct {
         \\    pub const allocator = 1;
         \\    /// Deprecated; use the other one.
@@ -884,6 +897,7 @@ const SearchLoader = struct {
         \\    pub fn pageSize() void {}
         \\};
         \\pub const names = struct {
+        \\    pub fn Original() void {}
         \\    pub fn get() void {}
         \\    pub fn string() void {}
         \\    /// How to do it with a string, in a few words.
@@ -946,6 +960,22 @@ test "search order" {
         errdefer std.debug.print("query: {s}\n", .{case[0]});
         try expectBetter(index, case[0], case[1], case[2]);
     }
+}
+
+test "search lists a declaration once, under the best name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), SearchLoader{});
+
+    // The limit counts different declarations.
+    const matches = try index.search(arena.allocator(), "List add", 2);
+    try std.testing.expectEqual(2, matches.len);
+    try std.testing.expectEqualStrings("std.List.add", matches[0].entry.name);
+    try std.testing.expectEqualStrings("std.BigList.addSlice", matches[1].entry.name);
+    // An alias is not hidden if the query asks for it.
+    const alias = try index.search(arena.allocator(), "Reexport", 10);
+    try std.testing.expectEqual(1, alias.len);
+    try std.testing.expectEqualStrings("std.list.Reexport", alias[0].entry.name);
 }
 
 test "search finds names and doc comments" {
