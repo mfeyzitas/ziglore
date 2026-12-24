@@ -601,8 +601,13 @@ pub fn kind(decl: *const Decl) []const u8 {
     return namespace.file.tree.tokenSlice(namespace.file.tree.nodeMainToken(namespace.node));
 }
 
-/// Writes `file:line` relative to the `std` directory.
+/// Writes `file:line` relative to the `std` directory, or only `file` for a declaration
+/// that stands for a whole file.
 pub fn writeLocation(out: *Writer, decl: *const Decl) Writer.Error!void {
+    if (decl.namespace) |namespace| {
+        // A function that returns a file is still a function.
+        if (namespace.node == .root and initExpression(decl) != null) return out.writeAll(namespace.file.path);
+    }
     try writeNodeLocation(out, decl.file, decl.node);
 }
 
@@ -1157,6 +1162,40 @@ test "members are listed under the generic type and not under a use of it" {
             if (entry.decl == decl) break entry.name;
         } else "nothing";
         try std.testing.expectEqualStrings(case[1], listed);
+    }
+}
+
+test "the location of a file is the file and not its import" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{
+        .{
+            "std.zig",
+            \\pub const Reader = @import("Io/Reader.zig");
+            \\pub const Alias = Reader;
+            \\pub const Nested = Reader.Nested;
+            \\pub fn Generic() type {
+            \\    return @import("Io/Reader.zig");
+            \\}
+            \\pub const missing = @import("missing.zig");
+        },
+        .{
+            "Io/Reader.zig",
+            \\pub const Self = @This();
+            \\pub const Nested = struct {};
+        },
+    } });
+    for ([_][2][]const u8{
+        .{ "std.Reader", "Io/Reader.zig" },
+        .{ "std.Alias", "Io/Reader.zig" },
+        .{ "std.Reader.Self", "Io/Reader.zig" },
+        .{ "std.Nested", "Io/Reader.zig:2" },
+        .{ "std.Generic", "std.zig:4" },
+        .{ "std.missing", "std.zig:7" },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena.allocator());
+        try writeLocation(&out.writer, index.find(case[0]).?.target.?);
+        try std.testing.expectEqualStrings(case[1], out.written());
     }
 }
 

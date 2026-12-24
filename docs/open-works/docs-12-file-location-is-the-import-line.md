@@ -1,7 +1,7 @@
 # The location of a file namespace is the line of its `@import`, not the file
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:516-520` (`writeLocation`), `src/std_index.zig:561-562` and `src/tools.zig:115` (callers that pass the declaration)
 
 ## Problem
@@ -52,3 +52,10 @@ If `decl.namespace` is the root of a file (`namespace.node == .root`), print
 `namespace.file.path` as the location, for example
 `std.mem.Allocator (file, mem/Allocator.zig)`. `kind` already makes this test at
 `src/std_index.zig:511`.
+
+## Resolution
+
+The location of a declaration that stands for a whole file is the path of that file:
+`std.mem.Allocator (file, mem/Allocator.zig)`. This includes `pub const Self = @This();`
+at the top level of a file. The line of the import is no longer printed, but the import
+itself is, and its parent file is the namespace before the last part of the name.
