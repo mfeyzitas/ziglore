@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const Docs = @import("docs.zig").Docs;
 const rpc = @import("rpc.zig");
 
 /// Upper limit for one incoming message. Requests hold a short query, so this is
@@ -9,15 +10,19 @@ const rpc = @import("rpc.zig");
 const max_message_bytes = 1024 * 1024;
 
 pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const docs: Docs = try .load(arena, init.io);
     // stdout is reserved for protocol messages, so logs go to stderr.
-    std.log.info("ziglore {s}", .{build_options.version});
+    std.log.info("ziglore {s}: Zig {s}, {d} language reference sections", .{
+        build_options.version, docs.zig_version, docs.langref.sections.len,
+    });
 
-    const in_buffer = try init.arena.allocator().alloc(u8, max_message_bytes);
+    const in_buffer = try arena.alloc(u8, max_message_bytes);
     var in = std.Io.File.stdin().readerStreaming(init.io, in_buffer);
     var out_buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
 
-    try rpc.serve(init.gpa, &in.interface, &out.interface);
+    try rpc.serve(init.gpa, &docs, &in.interface, &out.interface);
 }
 
 test "the version from build.zig.zon is a valid semantic version" {
@@ -26,5 +31,8 @@ test "the version from build.zig.zon is a valid semantic version" {
 
 test {
     // Tests in other files run only if the file is referenced from a test here.
-    _ = rpc;
+    _ = @import("docs.zig");
+    _ = @import("langref.zig");
+    _ = @import("rpc.zig");
+    _ = @import("tools.zig");
 }

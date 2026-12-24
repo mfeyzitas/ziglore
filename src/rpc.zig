@@ -10,6 +10,9 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const build_options = @import("build_options");
+const Docs = @import("docs.zig").Docs;
+const langref = @import("langref.zig");
+const tools = @import("tools.zig");
 
 const protocol_version = "2026-07-28";
 
@@ -39,7 +42,7 @@ const cache_ttl_ms = 0;
 ///
 /// The longest accepted message is the buffer capacity of `in`. Longer ones are
 /// skipped and answered with an error, so one bad message does not end the server.
-pub fn serve(gpa: Allocator, in: *Reader, out: *Writer) !void {
+pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
 
@@ -60,14 +63,14 @@ pub fn serve(gpa: Allocator, in: *Reader, out: *Writer) !void {
             error.ReadFailed => |e| return e,
         } orelse return;
 
-        try handle(arena_state.allocator(), line, out);
+        try handle(arena_state.allocator(), docs, line, out);
         try out.flush();
     }
 }
 
 /// Handles one message and writes at most one response line to `out`.
 /// `arena` must outlive the call only; nothing allocated from it is kept.
-fn handle(arena: Allocator, line: []const u8, out: *Writer) !void {
+fn handle(arena: Allocator, docs: *const Docs, line: []const u8, out: *Writer) !void {
     const message = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         else => return writeError(out, .null, .parse_error, "Parse error"),
@@ -112,7 +115,7 @@ fn handle(arena: Allocator, line: []const u8, out: *Writer) !void {
     if (std.mem.eql(u8, method, "tools/list")) {
         return writeResult(out, id, .{
             .resultType = "complete",
-            .tools = .{},
+            .tools = tools.definitions,
             .ttlMs = cache_ttl_ms,
             .cacheScope = "public",
             ._meta = result_meta,
@@ -121,8 +124,17 @@ fn handle(arena: Allocator, line: []const u8, out: *Writer) !void {
     if (std.mem.eql(u8, method, "tools/call")) {
         const name = getString(params, "name") orelse
             return writeError(out, id, .invalid_params, "Missing tool name");
-        const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
-        return writeError(out, id, .invalid_params, text);
+        const arguments = getObject(params, "arguments") orelse json.ObjectMap.empty;
+        const result = try tools.call(arena, docs, name, arguments) orelse {
+            const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
+            return writeError(out, id, .invalid_params, text);
+        };
+        return writeResult(out, id, .{
+            .resultType = "complete",
+            .content = .{.{ .type = "text", .text = result.text }},
+            .isError = result.is_error,
+            ._meta = result_meta,
+        });
     }
     return writeError(out, id, .method_not_found, "Method not found");
 }
@@ -192,10 +204,13 @@ const test_server_info =
 
 /// Runs `input` through a whole server and compares everything that it writes.
 fn expectOutput(input: []const u8, expected: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const docs: Docs = .{ .zig_version = "0.0.0", .langref = try .parse(arena.allocator(), langref.test_html) };
     var in: Reader = .fixed(input);
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try serve(std.testing.allocator, &in, &out.writer);
+    try serve(std.testing.allocator, &docs, &in, &out.writer);
     try std.testing.expectEqualStrings(expected, out.written());
 }
 
@@ -207,11 +222,11 @@ test "server/discover reports the version and the tools capability" {
     ++ test_server_info ++ "}}\n");
 }
 
-test "tools/list returns an array" {
+test "tools/call returns the text of the tool" {
     try expectOutput(
-        \\{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{
+        \\{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"show","arguments":{"name":"defer"},
     ++ test_meta ++ "}}\n",
-        \\{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","tools":[],"ttlMs":0,"cacheScope":"public",
+        \\{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[{"type":"text","text":"defer (Zig 0.0.0 language reference)\n\nRuns an expression at scope exit."}],"isError":false,
     ++ test_server_info ++ "}}\n");
 }
 
