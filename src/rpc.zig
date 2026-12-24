@@ -11,6 +11,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const build_options = @import("build_options");
 const Docs = @import("docs.zig").Docs;
+const langref = @import("langref.zig");
 const tools = @import("tools.zig");
 
 const protocol_version = "2026-07-28";
@@ -36,6 +37,12 @@ const result_meta = .{
 /// server is upgraded, and asking a local process again costs almost nothing.
 const cache_ttl_ms = 0;
 
+/// How much memory the server keeps from one request for the next. The largest normal
+/// request is a search for a word that is in almost every name, such as "std". It needs
+/// about 1.1 MB, so with this limit normal use does not allocate again. A message with
+/// deep nesting can need 200 MB, which must not stay until the server exits.
+const max_retained_bytes = 2 * 1024 * 1024;
+
 /// Answers newline-delimited requests from `in` on `out` until `in` ends, which is
 /// how a client asks a stdio server to stop.
 ///
@@ -47,11 +54,11 @@ pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void
 
     while (true) {
         // Everything allocated for one request dies here, in one step.
-        _ = arena_state.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = max_retained_bytes });
 
         const line = in.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
-                try writeError(out, .null, .invalid_request, "Message too long");
+                try writeError(out, null, .invalid_request, "Message too long");
                 try out.flush();
                 _ = in.discardDelimiterInclusive('\n') catch |discard_err| switch (discard_err) {
                     error.EndOfStream => return,
@@ -72,14 +79,14 @@ pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void
 fn handle(arena: Allocator, docs: *const Docs, line: []const u8, out: *Writer) !void {
     const message = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => return writeError(out, .null, .parse_error, "Parse error"),
+        else => return writeError(out, null, .parse_error, "Parse error"),
     };
-    if (message != .object) return writeError(out, .null, .invalid_request, "Expected a JSON object");
+    if (message != .object) return writeError(out, null, .invalid_request, "Expected a JSON object");
     const request = message.object;
 
     // A message without an id is a notification, and those never get a response.
     const id = request.get("id") orelse return;
-    if (!isValidId(id)) return writeError(out, .null, .invalid_request, "The id must be a string or an integer");
+    if (!isValidId(id)) return writeError(out, null, .invalid_request, "The id must be a string or an integer");
 
     const jsonrpc = getString(request, "jsonrpc") orelse "";
     if (!std.mem.eql(u8, jsonrpc, "2.0")) return writeError(out, id, .invalid_request, "Expected jsonrpc 2.0");
@@ -125,7 +132,7 @@ fn handle(arena: Allocator, docs: *const Docs, line: []const u8, out: *Writer) !
             return writeError(out, id, .invalid_params, "Missing tool name");
         const arguments = getObject(params, "arguments") orelse json.ObjectMap.empty;
         const result = try tools.call(arena, docs, name, arguments) orelse {
-            const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
+            const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{langref.truncateUtf8(name, 100)});
             return writeError(out, id, .invalid_params, text);
         };
         return writeResult(out, id, .{
@@ -164,7 +171,9 @@ fn writeResult(out: *Writer, id: json.Value, result: anytype) Writer.Error!void 
     try writeMessage(out, .{ .jsonrpc = "2.0", .id = id, .result = result });
 }
 
-fn writeError(out: *Writer, id: json.Value, code: ErrorCode, message: []const u8) Writer.Error!void {
+/// `id` is null if it could not be read. MCP then wants the field to be absent, unlike
+/// plain JSON-RPC, which sends a null id.
+fn writeError(out: *Writer, id: ?json.Value, code: ErrorCode, message: []const u8) Writer.Error!void {
     try writeMessage(out, .{
         .jsonrpc = "2.0",
         .id = id,
@@ -187,7 +196,7 @@ fn writeUnsupportedVersion(out: *Writer, id: json.Value, requested: []const u8) 
 
 /// Minified JSON contains no raw newline, so the newline is a safe terminator.
 fn writeMessage(out: *Writer, message: anytype) Writer.Error!void {
-    try json.Stringify.value(message, .{}, out);
+    try json.Stringify.value(message, .{ .emit_null_optional_fields = false }, out);
     try out.writeByte('\n');
 }
 
@@ -276,10 +285,10 @@ test "malformed messages get an error and do not end the server" {
         \\{"jsonrpc":"2.0","id":99999999999999999999}
         \\
     ,
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Expected a JSON object"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The id must be a string or an integer"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The id must be a string or an integer"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Expected a JSON object"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"The id must be a string or an integer"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"The id must be a string or an integer"}}
         \\{"jsonrpc":"2.0","id":3,"error":{"code":-32600,"message":"Expected jsonrpc 2.0"}}
         \\{"jsonrpc":"2.0","id":99999999999999999999,"error":{"code":-32600,"message":"Missing method"}}
         \\
@@ -291,4 +300,113 @@ test "notifications and empty input get no response" {
     try expectOutput(
         \\{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
     , "");
+}
+
+test "tools/list describes every tool" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs: Docs = try .forTesting(arena);
+    var out: Writer.Allocating = .init(arena);
+    try handle(arena, &docs,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{
+    ++ test_meta ++ "}}", &out.writer);
+
+    const Response = struct {
+        id: u32,
+        result: struct {
+            resultType: []const u8,
+            ttlMs: u32,
+            cacheScope: []const u8,
+            tools: []const struct {
+                name: []const u8,
+                description: []const u8,
+                inputSchema: struct { type: []const u8, properties: json.Value, required: []const []const u8 },
+            },
+        },
+    };
+    const response = try json.parseFromSliceLeaky(Response, arena, out.written(), .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("complete", response.result.resultType);
+    try std.testing.expectEqualStrings("public", response.result.cacheScope);
+    const expected = [_]struct { []const u8, []const u8 }{
+        .{ "search_langref", "query" },
+        .{ "search_std", "query" },
+        .{ "show", "name" },
+    };
+    try std.testing.expectEqual(expected.len, response.result.tools.len);
+    for (expected, response.result.tools) |e, tool| {
+        try std.testing.expectEqualStrings(e[0], tool.name);
+        try std.testing.expectEqualStrings("object", tool.inputSchema.type);
+        try std.testing.expectEqual(1, tool.inputSchema.required.len);
+        try std.testing.expectEqualStrings(e[1], tool.inputSchema.required[0]);
+        try std.testing.expect(tool.inputSchema.properties.object.contains(e[1]));
+    }
+}
+
+test "a mistake in a tool call is a result with isError" {
+    try expectOutput(
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{},
+    ++ test_meta ++ "}}\n",
+        \\{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","content":[{"type":"text","text":"Missing argument: name (a string that is not empty)"}],"isError":true,
+    ++ test_server_info ++ "}}\n");
+}
+
+test "a message that is too long gets an error and does not end the server" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const docs: Docs = try .forTesting(arena.allocator());
+    const too_long: [100]u8 = @splat('x');
+    var input: Reader = .fixed(too_long ++ "\n[]\n" ++ too_long);
+    // The capacity of this buffer is the longest message.
+    var buffer: [40]u8 = undefined;
+    var in = input.limited(.unlimited, &buffer);
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try serve(std.testing.allocator, &docs, &in.interface, &out.writer);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Message too long"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Expected a JSON object"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Message too long"}}
+        \\
+    , out.written());
+}
+
+/// A writer that records, each time it is flushed, how many bytes the server holds.
+const MemoryProbe = struct {
+    gpa: std.testing.FailingAllocator,
+    held: [6]usize = undefined,
+    flushes: usize = 0,
+    writer: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const probe: *MemoryProbe = @alignCast(@fieldParentPtr("writer", w));
+        probe.held[probe.flushes] = probe.gpa.allocated_bytes - probe.gpa.freed_bytes;
+        probe.flushes += 1;
+        w.end = 0;
+        return Writer.countSplat(data, splat);
+    }
+};
+
+test "each response is flushed, and the memory of a large request is released" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const docs: Docs = try .forTesting(arena.allocator());
+    // Deep nesting needs the most memory for its size, also if the parser then fails.
+    const large: [100_000]u8 = @splat('[');
+    // The last but one is too long for the buffer, which is answered in another place.
+    var input: Reader = .fixed(large ++ "\n[]\n" ++ large ++ "\n[]\n" ++ large ++ large ++ "\n[]\n");
+    var in_buffer: [large.len + 1]u8 = undefined;
+    var in = input.limited(.unlimited, &in_buffer);
+    var buffer: [256]u8 = undefined;
+    var probe: MemoryProbe = .{
+        .gpa = .init(std.testing.allocator, .{}),
+        .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = MemoryProbe.drain } },
+    };
+    try serve(probe.gpa.allocator(), &docs, &in.interface, &probe.writer);
+
+    try std.testing.expectEqual(6, probe.flushes);
+    // Otherwise the messages are too small to show anything.
+    try std.testing.expect(probe.held[0] > 2 * max_retained_bytes);
+    try std.testing.expect(probe.held[1] <= max_retained_bytes + 1024);
+    try std.testing.expect(probe.held[3] <= max_retained_bytes + 1024);
 }

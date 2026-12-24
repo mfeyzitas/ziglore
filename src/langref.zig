@@ -8,6 +8,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const match = @import("match.zig");
 
 pub const Section = struct {
     /// The HTML anchor, for example `Doc-Comments`.
@@ -21,7 +22,7 @@ pub const Section = struct {
 
 pub const Match = struct {
     section: *const Section,
-    score: f64,
+    score: f32,
     excerpt: []const u8,
 };
 
@@ -81,48 +82,56 @@ pub const Langref = struct {
     ///
     /// Ranking is TF-IDF: a term counts more if it is frequent in the section and rare
     /// in the whole document. Words like "the" are in most sections, so they get a
-    /// weight near zero and need no stop list.
+    /// weight near zero and need no stop list. A title counts like a name in the
+    /// standard library, because `@intFromFloat` is one too.
     pub fn search(langref: Langref, arena: Allocator, query: []const u8, limit: usize) ![]const Match {
-        const sections = langref.sections;
-        const scores = try arena.alloc(f64, sections.len);
-        @memset(scores, 0);
-        // For each section, where its rarest matching term is, to pick the excerpt.
-        const best = try arena.alloc(struct { weight: f64, pos: usize }, sections.len);
-        @memset(best, .{ .weight = 0, .pos = 0 });
-        const frequency = try arena.alloc(f64, sections.len);
+        const Score = struct {
+            title: f32 = 0,
+            text: f32 = 0,
+            /// The part of the title that the terms so far cover.
+            covered: u64 = 0,
+            /// Where the rarest matching term is, to pick the excerpt.
+            excerpt_weight: f32 = 0,
+            excerpt_pos: usize = 0,
 
-        var terms = mem.tokenizeAny(u8, query, &std.ascii.whitespace);
-        while (terms.next()) |term| {
-            var sections_with_term: f64 = 0;
-            for (sections, frequency) |section, *f| {
-                const in_text: f64 = @floatFromInt(@min(countTerm(section.text, term), max_counted));
-                const in_title: f64 = if (findTerm(section.title, 0, term) != null) title_weight else 0;
-                const whole_title: f64 = if (std.ascii.eqlIgnoreCase(section.title, term) or
-                    std.ascii.eqlIgnoreCase(section.id, term)) title_weight else 0;
-                f.* = in_text + in_title + whole_title;
-                if (f.* > 0) sections_with_term += 1;
+            /// The current term.
+            fit: match.Fit,
+            count: usize,
+        };
+        const sections = langref.sections;
+        const scores = try arena.alloc(Score, sections.len);
+        @memset(scores, .{ .fit = .{}, .count = 0 });
+
+        for (try queryTerms(arena, query)) |term| {
+            var sections_with_term: usize = 0;
+            for (sections, scores) |section, *score| {
+                score.fit = match.fitName(section.title, term);
+                if (score.fit.kind == .inside or !score.fit.addsTo(score.covered)) score.fit = .{};
+                score.covered |= score.fit.bytes;
+                score.count = @min(countTerm(section.text, term), max_counted);
+                if (score.fit.kind != .none or score.count > 0) sections_with_term += 1;
             }
             if (sections_with_term == 0) continue;
 
-            const total: f64 = @floatFromInt(sections.len);
-            // The +1 keeps a term that is in every section slightly above zero.
-            const weight = @log(1 + total / sections_with_term) - @log(2.0) + 0.01;
-            for (sections, frequency, scores, best) |section, f, *score, *b| {
-                if (f == 0) continue;
-                score.* += f * weight;
-                if (weight > b.weight) {
-                    if (findTerm(section.text, 0, term)) |pos| b.* = .{ .weight = weight, .pos = pos };
+            const weight = match.rarity(sections.len, sections_with_term);
+            for (sections, scores) |section, *score| {
+                score.title += weight * score.fit.quality;
+                score.text += weight * @as(f32, @floatFromInt(score.count));
+                if (score.count > 0 and weight > score.excerpt_weight) {
+                    score.excerpt_weight = weight;
+                    score.excerpt_pos = match.findWord(section.text, 0, term).?;
                 }
             }
         }
 
         var matches: std.ArrayList(Match) = .empty;
-        for (sections, scores, best) |*section, score, b| {
-            if (score == 0) continue;
+        for (sections, scores) |*section, score| {
+            const total = score.text + score.title * title_weight * match.coverageWeight(section.title, score.covered);
+            if (total == 0) continue;
             try matches.append(arena, .{
                 .section = section,
-                .score = score,
-                .excerpt = lineAt(section.text, b.pos),
+                .score = total,
+                .excerpt = lineAt(section.text, score.excerpt_pos),
             });
         }
         // Stable, so equal scores stay in document order.
@@ -137,28 +146,26 @@ pub const Langref = struct {
 
 /// Without this limit, a long section wins only because it is long.
 const max_counted = 5;
-const title_weight = 10;
+const title_weight = 20;
 
-/// Finds `term` at the start of a word, ignoring case. "defer" does not match
-/// "errdefer", but "pointer" matches "pointers".
-fn findTerm(text: []const u8, start: usize, term: []const u8) ?usize {
-    var pos = start;
-    while (std.ascii.findIgnoreCasePos(text, pos, term)) |found| {
-        if (found == 0 or !isWordByte(text[found - 1]) or !isWordByte(term[0])) return found;
-        pos = found + 1;
+/// Splits at whitespace, because `.?` and `+%` are terms too, and removes the
+/// punctuation around words. The longest comes first, which `match.Fit.addsTo` needs.
+fn queryTerms(arena: Allocator, query: []const u8) Allocator.Error![]const []const u8 {
+    var terms: std.ArrayList([]const u8) = .empty;
+    var words = mem.tokenizeAny(u8, query, &std.ascii.whitespace);
+    while (words.next()) |word| {
+        const trimmed = mem.trim(u8, word, ".,:;!?()[]{}\"'`");
+        try terms.append(arena, if (trimmed.len == 0) word else trimmed);
     }
-    return null;
+    match.sortLongestFirst(terms.items);
+    return terms.items;
 }
 
 fn countTerm(text: []const u8, term: []const u8) usize {
     var count: usize = 0;
     var pos: usize = 0;
-    while (findTerm(text, pos, term)) |found| : (pos = found + term.len) count += 1;
+    while (match.findWord(text, pos, term)) |found| : (pos = found + term.len) count += 1;
     return count;
-}
-
-fn isWordByte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 /// The line of `text` that contains `pos`, shortened to a readable length.
@@ -224,6 +231,9 @@ fn toText(arena: Allocator, html: []const u8) ![]const u8 {
 /// renderer never writes a break when it sees one. It records the strongest break
 /// since the last text, and writes that before the next text. So nested blocks and
 /// trailing whitespace cannot produce extra blank lines.
+///
+/// A row of a table must stay on one line. So inside a cell each line break becomes
+/// `<br>`, as is usual in Markdown, and each line of a code block becomes inline code.
 const Renderer = struct {
     out: *Writer.Allocating,
     pending: Break = .none,
@@ -233,11 +243,17 @@ const Renderer = struct {
     /// Nested inline code elements produce one pair of backticks.
     code_depth: usize = 0,
     list_depth: usize = 0,
+    /// For each open list, the number of its next item, or 0 if it has no numbers.
+    /// Lists that are nested deeper than this get no numbers.
+    next_numbers: [8]usize = @splat(0),
+    in_cell: bool = false,
+    /// The address of the open link, or empty if it stays inside the document.
+    link: []const u8 = "",
 
     /// Ordered by strength.
     const Break = enum { none, space, line, paragraph };
 
-    const Tag = enum { p, figure, figcaption, div, dl, table, aside, caption, ul, ol, li, dt, dd, tr, td, th, br, pre, code, kbd, samp };
+    const Tag = enum { p, figure, figcaption, div, dl, table, aside, caption, ul, ol, li, dt, dd, tr, td, th, br, pre, code, kbd, samp, a };
 
     fn render(r: *Renderer, html: []const u8) Writer.Error!void {
         var rest = html;
@@ -265,14 +281,26 @@ const Renderer = struct {
             .p, .figure, .figcaption, .div, .dl, .table, .aside, .caption => r.requestBreak(.paragraph),
             .ul, .ol => {
                 r.requestBreak(if (r.list_depth > 1 or (r.list_depth == 1 and !closing)) .line else .paragraph);
-                if (closing) r.list_depth -|= 1 else r.list_depth += 1;
+                if (closing) {
+                    r.list_depth -|= 1;
+                } else {
+                    if (r.list_depth < r.next_numbers.len) r.next_numbers[r.list_depth] = @intFromBool(kind == .ol);
+                    r.list_depth += 1;
+                }
             },
             .li => {
                 r.requestBreak(.line);
                 if (!closing) {
                     try r.flushBreak();
                     try r.out.writer.splatByteAll(' ', (r.list_depth -| 1) * 2);
-                    try r.marker("- ");
+                    const depth = r.list_depth -| 1;
+                    if (depth < r.next_numbers.len and r.next_numbers[depth] != 0) {
+                        try r.out.writer.print("{d}", .{r.next_numbers[depth]});
+                        try r.marker(". ");
+                        r.next_numbers[depth] += 1;
+                    } else {
+                        try r.marker("- ");
+                    }
                 }
             },
             .dt, .br => r.requestBreak(.line),
@@ -289,22 +317,31 @@ const Renderer = struct {
                 }
             },
             .td, .th => if (closing) {
+                r.in_cell = false;
                 r.after_marker = false;
                 r.pending = .space;
             } else {
                 try r.flushBreak();
                 try r.marker("| ");
+                r.in_cell = true;
             },
             .pre => if (closing) {
                 r.in_pre = false;
+                if (r.in_cell) {
+                    // Drops the line break at the end of the block.
+                    r.pending = .none;
+                    try r.out.writer.writeByte('`');
+                    return r.requestBreak(.paragraph);
+                }
                 if (!mem.endsWith(u8, r.out.written(), "\n")) try r.out.writer.writeByte('\n');
                 try r.out.writer.writeAll("```");
                 r.requestBreak(.paragraph);
             } else {
                 r.requestBreak(.paragraph);
                 try r.flushBreak();
-                try r.out.writer.writeAll("```\n");
                 r.in_pre = true;
+                if (r.in_cell) return r.marker("`");
+                try r.out.writer.writeAll("```\n");
             },
             .code, .kbd, .samp => if (closing) {
                 r.code_depth -|= 1;
@@ -316,14 +353,23 @@ const Renderer = struct {
                 }
                 r.code_depth += 1;
             },
+            // Links inside the document are left out, because `show` accepts their text.
+            .a => if (!closing) {
+                _, const href = mem.cut(u8, source, "href=\"") orelse return;
+                if (mem.startsWith(u8, href, "http")) r.link, _ = mem.cut(u8, href, "\"") orelse return;
+            } else if (r.link.len != 0) {
+                // Not through `flushBreak`: a break that is pending belongs after the address.
+                try r.out.writer.print(" ({s})", .{r.link});
+                r.link = "";
+            },
         }
     }
 
     fn text(r: *Renderer, source: []const u8) Writer.Error!void {
         var rest = source;
         while (rest.len > 0) {
-            if (!r.in_pre and std.ascii.isWhitespace(rest[0])) {
-                r.requestBreak(.space);
+            if ((!r.in_pre or r.in_cell) and std.ascii.isWhitespace(rest[0])) {
+                r.requestBreak(if (r.in_pre and rest[0] == '\n') .line else .space);
                 rest = rest[1..];
                 continue;
             }
@@ -346,6 +392,9 @@ const Renderer = struct {
             r.after_marker = false;
         }
         if (r.out.written().len == 0) return;
+        if (r.in_cell and @backingInt(r.pending) >= @backingInt(Break.line)) {
+            return r.out.writer.writeAll(if (r.in_pre) "`<br>`" else "<br>");
+        }
         try r.out.writer.writeAll(switch (r.pending) {
             .none => "",
             .space => " ",
@@ -416,6 +465,55 @@ test "lists, definitions and tables" {
     try expectText("<table><tr>\n<th>Name</th>\n<th>Use</th>\n</tr><tr><td><code>u8</code></td><td>byte</td></tr></table>", "| Name | Use |\n| `u8` | byte |");
 }
 
+test "the end of a list restores the indentation of the outer one" {
+    try expectText(
+        "<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul><p>d</p><ul><li>e</li></ul>",
+        "- a\n  - b\n- c\n\nd\n\n- e",
+    );
+}
+
+test "a table row is one line, also with code blocks and lists in its cells" {
+    try expectText(
+        \\<table><tr><td>Add</td><td><pre><code>a + b
+        \\a += b</code></pre></td><td>
+        \\  <ul>
+        \\    <li><a href="#Integers">Integers</a></li>
+        \\    <li>Floats</li>
+        \\  </ul>
+        \\</td><td>Same as:
+        \\  <pre><code>
+        \\{
+        \\    x;
+        \\
+        \\}
+        \\</code></pre>
+        \\</td></tr><tr><td><p>one</p><p>two</p></td><td></td></tr></table><pre>a
+        \\  b</pre>
+    ,
+        \\| Add | `a + b`<br>`a += b` | - Integers<br>- Floats | Same as:<br>`{`<br>`x;`<br>`}` |
+        \\| one<br>two |  |
+        \\
+        \\```
+        \\a
+        \\  b
+        \\```
+    );
+}
+
+test "ordered lists have numbers" {
+    try expectText(
+        "<ol><li>one<ul><li>x</li></ul></li><li>two<ol><li>y</li></ol></li><li>three</li></ol><ul><li>z</li></ul>",
+        "1. one\n  - x\n2. two\n  1. y\n3. three\n\n- z",
+    );
+}
+
+test "external links keep their address" {
+    try expectText(
+        "<p>See <a href=\"https://z.org/a#b\">\n the <kbd>-I</kbd> flag </a> and <a href=\"#Floats\">Floats</a>, <a>this</a>.</p>",
+        "See the `-I` flag (https://z.org/a#b) and Floats, this.",
+    );
+}
+
 test "sections, lookup and subsections" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -458,6 +556,48 @@ test "search ranks titles first and matches at word starts" {
     try std.testing.expectEqualStrings("Runs an expression at scope exit.", scope[0].excerpt);
     try std.testing.expectEqual(1, (try langref.search(arena.allocator(), "scope", 1)).len);
     try std.testing.expectEqual(0, (try langref.search(arena.allocator(), "zebra", 10)).len);
+}
+
+test "search finds the words in the name of a builtin" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const langref: Langref = try .parse(arena.allocator(),
+        \\<main><h2 id="Time">Compile Time</h2>An error here is an error when you compile.
+        \\<h2 id="Cast">Out of Bounds Float Cast</h2>A float to int cast.
+        \\<h2 id="compileError">@compileError</h2>Stops.
+        \\<h2 id="intFromFloat">@intFromFloat</h2>Converts.</main>
+    );
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "compile error", "compileError" },
+        .{ "How do I convert a float to an int?", "intFromFloat" },
+        .{ "@intFromFloat", "intFromFloat" },
+    };
+    for (cases) |case| {
+        const matches = try langref.search(arena.allocator(), case[0], 1);
+        try std.testing.expectEqualStrings(case[1], matches[0].section.id);
+    }
+}
+
+test "a long section does not win only because it repeats a word" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const langref: Langref = try .parse(arena.allocator(),
+        \\<main><h2 id="long">Long</h2>loop loop loop loop loop loop loop loop loop loop
+        \\<h2 id="short">Short</h2>loop loop loop loop loop label
+        \\<h2 id="other">Other</h2>nothing</main>
+    );
+    const matches = try langref.search(arena.allocator(), "loop label", 1);
+    try std.testing.expectEqualStrings("short", matches[0].section.id);
+}
+
+test "the excerpt is the line of the rarest word, cut to a readable length" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const filler: [300]u8 = @splat('x');
+    const langref: Langref = try .parse(arena.allocator(), "<main><h2 id=\"a\">A</h2><p>common</p><p>scarcely " ++ filler ++
+        "</p><h2 id=\"b\">B</h2>common</main>");
+    const matches = try langref.search(arena.allocator(), "common scarcely", 1);
+    try std.testing.expectEqualStrings("scarcely " ++ filler[0..231], matches[0].excerpt);
 }
 
 test "truncateUtf8 keeps characters whole" {

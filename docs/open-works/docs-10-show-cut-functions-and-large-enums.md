@@ -1,7 +1,7 @@
 # The size cap of `show` gives wrong advice for a function and hides the members of a large enum
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/tools.zig:127-133` (the cut and its message), `src/std_index.zig:592-621` (`writeMembers`: all fields first, then the members)
 
 ## Problem
@@ -53,3 +53,12 @@ followed.
   message: "Cut: the first N of M bytes are shown. The source is at file:line."
 - For a namespace, print the public members before the fields, or give the fields
   a part of the cap (for example a half) and say how many fields were left out.
+
+## Resolution
+
+- A cut result ends at the end of a line. For a declaration without members, the message
+  names the source: "The source is at zig/llvm/Builder.zig:14607 in the standard library."
+- The fields of one type get at most 35,000 bytes. After that, `show` says how many
+  fields are left out and prints the public members. `show` of one field works
+  (docs-09). The limit is below the cap of 40,000 so that the members fit, and above
+  the size of the largest enum that was complete before, `std.zig.Ast.Node.Tag`.

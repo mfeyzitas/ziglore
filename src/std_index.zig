@@ -7,7 +7,8 @@
 //! four kinds of expression: an `@import`, a path such as `a.b.c`, a container such as
 //! `struct {...}`, and a call to a function that ends with `return` of one of these.
 //! Anything else, such as `if (builtin.os.tag == ...)`, needs real compile-time
-//! evaluation. Such a declaration is listed, but not followed.
+//! evaluation. Such a declaration is listed, but not followed. The members that it can
+//! have are unknown here, so nothing may claim that they do not exist.
 
 const std = @import("std");
 const mem = std.mem;
@@ -15,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Node = std.zig.Ast.Node;
 const Writer = std.Io.Writer;
+const match = @import("match.zig");
 
 const log = std.log.scoped(.std_index);
 
@@ -51,6 +53,9 @@ const Decl = struct {
     target: ?*const Decl = null,
     /// The doc comment, or that of the target or the file if there is none here.
     doc: []const u8 = "",
+    /// The declaration whose `if` or `switch` decides what this one is. It is this one,
+    /// or `system` for `system.AF`. Null if the value does not depend on a condition.
+    condition: ?*const Decl = null,
 };
 
 const Entry = struct {
@@ -58,9 +63,19 @@ const Entry = struct {
     decl: *const Decl,
 };
 
+/// How far a name could be followed.
+pub const Lookup = struct {
+    /// The last declaration that was found. Null stands for `std` itself.
+    decl: ?*const Decl,
+    /// The part of the name that leads to `decl`.
+    name: []const u8,
+    /// The rest of the name. Empty if all of it was found.
+    missing: []const u8,
+};
+
 pub const Match = struct {
     entry: *const Entry,
-    score: i64,
+    score: f32,
 };
 
 pub const StdIndex = struct {
@@ -79,33 +94,61 @@ pub const StdIndex = struct {
 
     /// Finds a public declaration by a full name that starts with `std.`.
     pub fn find(index: StdIndex, name: []const u8) ?*const Decl {
+        const found = index.lookup(name) orelse return null;
+        return if (found.missing.len == 0) found.decl else null;
+    }
+
+    /// Follows a full name as far as possible. Null if it does not start with `std`.
+    pub fn lookup(index: StdIndex, name: []const u8) ?Lookup {
         var segments = mem.splitScalar(u8, name, '.');
         if (!mem.eql(u8, segments.first(), "std")) return null;
-        var namespace = index.root;
-        var found: ?*const Decl = null;
+        var found: Lookup = .{ .decl = null, .name = "std", .missing = segments.rest() };
         while (segments.next()) |segment| {
-            if (found) |decl| namespace = decl.namespace orelse return null;
-            const decl = namespace.members.get(segment) orelse return null;
-            if (!decl.is_pub) return null;
-            found = decl;
+            const namespace = if (found.decl) |decl| decl.namespace orelse break else index.root;
+            const decl = namespace.members.get(segment) orelse
+                getQuoted(namespace, segment) orelse break;
+            if (!decl.is_pub) break;
+            const end = segments.index orelse name.len + 1;
+            found = .{ .decl = decl, .name = name[0 .. end - 1], .missing = segments.rest() };
         }
         return found;
     }
 
-    /// Returns up to `limit` declarations, best first. Names count most, and the words
-    /// may be in any part of the name or in the doc comment. If no declaration has
-    /// all the words, those with the most words are returned.
+    /// Like `writeDecl`, for `std` itself, which is a file and not a declaration.
+    pub fn writeRoot(index: StdIndex, out: *Writer) Writer.Error!void {
+        try out.print("std (file, {s})\n", .{index.root.file.path});
+        try writeMembers(out, index.root);
+    }
+
+    /// Returns up to `limit` different declarations, best first, each under its best name.
+    ///
+    /// Each word of the query adds its rarity times how well it matches a declaration.
+    /// So a word such as "to" or `std`, which matches almost everywhere, adds almost
+    /// nothing and needs no stop list, and no word is required to match.
     pub fn search(index: StdIndex, arena: Allocator, query: []const u8, limit: usize) ![]const Match {
-        var matches: std.ArrayList(Match) = .empty;
-        var most_terms: usize = 1;
-        for (index.entries) |*entry| {
-            const matched, const score = scoreEntry(entry, query);
-            if (matched < most_terms) continue;
-            if (matched > most_terms) {
-                most_terms = matched;
-                matches.clearRetainingCapacity();
+        const scoring: Scoring = .{
+            .entries = index.entries,
+            .totals = try arena.alloc(f32, index.entries.len),
+            .covered = try arena.alloc(u64, index.entries.len),
+            .fits = try arena.alloc(match.Fit, index.entries.len),
+        };
+        @memset(scoring.totals, 0);
+        @memset(scoring.covered, 0);
+
+        for (try match.queryWords(arena, query)) |word| {
+            var rest = word;
+            while (!scoring.add(rest)) {
+                // No name contains it. It may come from an older version, such as
+                // `getStdOut`, and then "get" and "StdOut" lead to the current name.
+                const head, rest = match.cutFirstPart(rest) orelse break;
+                _ = scoring.add(head);
             }
-            try matches.append(arena, .{ .entry = entry, .score = score });
+        }
+
+        var matches: std.ArrayList(Match) = .empty;
+        for (index.entries, scoring.totals, scoring.covered) |*entry, total, covered| {
+            if (total == 0) continue;
+            try matches.append(arena, .{ .entry = entry, .score = total * entryWeight(entry, covered) });
         }
         mem.sort(Match, matches.items, {}, struct {
             fn better(_: void, a: Match, b: Match) bool {
@@ -113,66 +156,97 @@ pub const StdIndex = struct {
                 return mem.lessThan(u8, a.entry.name, b.entry.name);
             }
         }.better);
-        return matches.items[0..@min(limit, matches.items.len)];
+        // A second name for the same declaration would only take a place of the limit.
+        var different: std.ArrayList(Match) = .empty;
+        next: for (matches.items) |candidate| {
+            if (different.items.len == limit) break;
+            for (different.items) |better| {
+                if (better.entry.decl.target == candidate.entry.decl.target) continue :next;
+            }
+            try different.append(arena, candidate);
+        }
+        return different.items;
     }
 };
 
-/// Returns how many words of `query` match, and how well.
-fn scoreEntry(entry: *const Entry, query: []const u8) struct { usize, i64 } {
-    const path, const last = if (mem.findScalarLast(u8, entry.name, '.')) |dot|
-        .{ entry.name[0..dot], entry.name[dot + 1 ..] }
-    else
-        .{ "", entry.name };
+/// The member `@"error"` for the name `error`, which users write without the quotes.
+fn getQuoted(namespace: *const Namespace, name: []const u8) ?*Decl {
+    // Long enough for every quoted name in the library.
+    var buffer: [128]u8 = undefined;
+    const quoted = std.fmt.bufPrint(&buffer, "@\"{s}\"", .{name}) catch return null;
+    return namespace.members.get(quoted);
+}
 
-    var matched: usize = 0;
-    var score: i64 = 0;
-    var terms = mem.tokenizeAny(u8, query, ". ()\t\r\n");
-    while (terms.next()) |term| {
-        const term_score: i64 = if (mem.eql(u8, last, term))
-            110
-        else if (std.ascii.eqlIgnoreCase(last, term))
-            100
-        else if (std.ascii.startsWithIgnoreCase(last, term))
-            50
-        else if (std.ascii.findIgnoreCase(last, term) != null)
-            40
-        else if (hasSegment(path, term))
-            35
-        else if (std.ascii.findIgnoreCase(path, term) != null)
-            15
-        else if (std.ascii.findIgnoreCase(entry.decl.doc, term) != null)
-            10
-        else
-            continue;
-        matched += 1;
-        score += term_score;
+/// A word in a doc comment often says little about the declaration itself.
+const doc_weight = 0.2;
+
+/// The scores of all entries while the words of a query are added one by one.
+const Scoring = struct {
+    entries: []const Entry,
+    totals: []f32,
+    /// The bytes of the last name that the words so far cover.
+    covered: []u64,
+    /// The fit of the current word.
+    fits: []match.Fit,
+
+    /// Returns whether any name contains `word`.
+    fn add(scoring: Scoring, word: []const u8) bool {
+        var in_name = false;
+        var count: usize = 0;
+        var abbreviation_count: usize = 0;
+        for (scoring.entries, scoring.covered, scoring.fits) |entry, *covered, *fit| {
+            const path, const last = mem.cutScalarLast(u8, entry.name, '.').?;
+            fit.* = match.fitName(last, word);
+            if (!fit.addsTo(covered.*)) fit.* = .{};
+            covered.* |= fit.bytes;
+
+            const in_path = fitPath(path, word);
+            if (in_path.quality > fit.quality) fit.* = in_path;
+            if (fit.kind != .none) in_name = true;
+            if (fit.quality < doc_weight and match.findWord(entry.decl.doc, 0, word) != null) {
+                fit.* = .{ .kind = .start, .quality = doc_weight };
+            }
+            switch (fit.kind) {
+                .none => {},
+                .abbreviation => abbreviation_count += 1,
+                .inside, .start => count += 1,
+            }
+        }
+
+        for (scoring.totals, scoring.fits) |*total, fit| {
+            if (fit.kind == .none) continue;
+            // `std` is in every name. As an abbreviation of "stdout" it must not make
+            // that word common, nor get the high weight of a rare word itself.
+            const matching = if (fit.kind == .abbreviation) abbreviation_count + count else count;
+            total.* += fit.quality * match.rarity(scoring.entries.len, matching);
+        }
+        return in_name;
     }
-    if (isSpelledOut(last, query)) score += 100;
+};
+
+/// The best fit of `word` in one of the names of `path`.
+fn fitPath(path: []const u8, word: []const u8) match.Fit {
+    var best: match.Fit = .{};
+    var names = mem.splitScalar(u8, path, '.');
+    while (names.next()) |name| {
+        var fit = match.fitName(name, word);
+        fit.quality *= match.coverageWeight(name, fit.bytes);
+        if (fit.quality > best.quality) best = fit;
+    }
+    return best;
+}
+
+/// What counts for a declaration no matter which word matched.
+fn entryWeight(entry: *const Entry, covered: u64) f32 {
+    var weight = match.coverageWeight(entry.decl.name, covered);
     // Short names are what most users look for; std.os.linux and std.c are deep and large.
-    score -= 3 * @as(i64, @intCast(mem.countScalar(u8, entry.name, '.')));
-    if (isDeprecated(entry.decl)) score -= 40;
-    return .{ matched, score };
-}
-
-/// Whether the words of `query` in sequence give `name`: "read file" for `readFile`,
-/// and "array list" for `array_list`.
-fn isSpelledOut(name: []const u8, query: []const u8) bool {
-    var rest = name;
-    for (query) |byte| {
-        if (byte == '_' or std.ascii.isWhitespace(byte)) continue;
-        rest = mem.trimStart(u8, rest, "_");
-        if (rest.len == 0 or std.ascii.toLower(rest[0]) != std.ascii.toLower(byte)) return false;
-        rest = rest[1..];
-    }
-    return rest.len == 0;
-}
-
-fn hasSegment(path: []const u8, term: []const u8) bool {
-    var segments = mem.splitScalar(u8, path, '.');
-    while (segments.next()) |segment| {
-        if (std.ascii.eqlIgnoreCase(segment, term)) return true;
-    }
-    return false;
+    const depth: f32 = @floatFromInt(mem.countScalar(u8, entry.name, '.'));
+    weight *= 1 - 0.07 * @min(depth, 10);
+    // The type `std.mem.Allocator` is a better start than a function `allocator`.
+    if (entry.decl.namespace != null) weight *= 1.1;
+    // Only a tie-break: a query with the exact deprecated name must still find it.
+    if (isDeprecated(entry.decl)) weight *= 0.9;
+    return weight;
 }
 
 fn isDeprecated(decl: *const Decl) bool {
@@ -201,10 +275,9 @@ fn Builder(comptime Loader: type) type {
             var next: usize = 0;
             // Several names can reach one namespace, and its members are listed only under
             // the first. The order decides which: `std.ArrayList` must win over the
-            // deprecated `std.ArrayListAligned`. So a deprecated name is used only if the
-            // whole library has no other.
-            var deprecated: std.ArrayList(Entry) = .empty;
-            var next_deprecated: usize = 0;
+            // deprecated `std.ArrayListAligned`, and `Hmac` over `HmacMd5 = Hmac(Md5)`. So
+            // the weaker names are used only if the whole library has no other.
+            var deferred: std.ArrayList(Entry) = .empty;
 
             while (true) {
                 while (next < queue.items.len) : (next += 1) {
@@ -218,17 +291,28 @@ fn Builder(comptime Loader: type) type {
                         }
                     }
                     for (new_entries) |entry| {
-                        if (entry.decl.namespace != null and isDeprecated(entry.decl)) try deprecated.append(b.arena, entry);
+                        if (entry.decl.namespace == null) continue;
+                        switch (priorityOf(entry.decl)) {
+                            .direct, .alias, .generic_wrapper => {},
+                            .deprecated, .instantiation => try deferred.append(b.arena, entry),
+                        }
                     }
                 }
-                if (next_deprecated == deprecated.items.len) return;
-                const entry = deprecated.items[next_deprecated];
-                next_deprecated += 1;
+                const entry = nextDeferred(deferred.items) orelse return;
                 const child = entry.decl.namespace.?;
-                if (child.name != null) continue;
                 child.name = entry.name;
                 try queue.append(b.arena, child);
             }
+        }
+
+        /// The first entry with the best priority whose namespace still has no name.
+        fn nextDeferred(deferred: []const Entry) ?Entry {
+            for ([_]Priority{ .deprecated, .instantiation }) |priority| {
+                for (deferred) |entry| {
+                    if (entry.decl.namespace.?.name == null and priorityOf(entry.decl) == priority) return entry;
+                }
+            }
+            return null;
         }
 
         /// Creates the entries for the public members of `namespace`, which has a name.
@@ -246,12 +330,18 @@ fn Builder(comptime Loader: type) type {
             return b.entries.items[first..];
         }
 
-        const Priority = enum { direct, alias, generic_wrapper, deprecated };
+        /// How well a name describes the namespace that it reaches, best first. A deprecated
+        /// generic type is still the definition, and an instantiation is only a use of one.
+        const Priority = enum { direct, alias, generic_wrapper, deprecated, instantiation };
 
         fn priorityOf(decl: *const Decl) Priority {
+            const target = decl.target.?;
+            if (initExpression(target)) |init| {
+                var call_buffer: [1]Node.Index = undefined;
+                if (target.file.tree.fullCall(&call_buffer, init) != null) return .instantiation;
+            }
             if (isDeprecated(decl)) return .deprecated;
             // The namespace belongs to another function: `return Aligned(T, null)`.
-            const target = decl.target.?;
             if (typeFunctionResult(target)) |result| {
                 var buffer: [2]Node.Index = undefined;
                 if (target.file.tree.fullContainerDecl(&buffer, result) == null) return .generic_wrapper;
@@ -269,6 +359,27 @@ fn Builder(comptime Loader: type) type {
             if (decl.doc.len == 0) if (decl.namespace) |namespace| {
                 decl.doc = try containerDoc(b.arena, namespace);
             };
+            if (decl.namespace == null) decl.condition = try b.conditionOf(target);
+        }
+
+        /// The declaration with a condition that keeps `start` from being followed, if
+        /// that is the reason.
+        fn conditionOf(b: *Self, start: *Decl) Allocator.Error!?*const Decl {
+            var decl = start;
+            // Like `followAliases`, this must also end for invalid code.
+            for (0..32) |_| {
+                if (hasConditionalValue(decl)) return decl;
+                const tree = &decl.file.tree;
+                var node = initExpression(decl) orelse return null;
+                // `system.AF` is unknown because `system` is.
+                const object = while (tree.nodeTag(node) == .field_access) {
+                    node, _ = tree.nodeData(node).node_and_token;
+                    if (try b.resolve(decl.parent, node)) |ref| break ref;
+                } else return null;
+                if (object != .decl) return null;
+                decl = try b.followAliases(object.decl);
+            }
+            return null;
         }
 
         fn followAliases(b: *Self, start: *Decl) Allocator.Error!*Decl {
@@ -446,6 +557,18 @@ fn initExpression(decl: *const Decl) ?Node.Index {
     return variable.ast.init_node.unwrap();
 }
 
+/// Whether a condition decides the value, and that value can be a type.
+fn hasConditionalValue(decl: *const Decl) bool {
+    const tree = &decl.file.tree;
+    const variable = tree.fullVarDecl(decl.node) orelse return false;
+    switch (tree.nodeTag(variable.ast.init_node.unwrap() orelse return false)) {
+        .if_simple, .@"if", .@"switch", .switch_comma, .@"orelse" => {},
+        else => return false,
+    }
+    const type_node = variable.ast.type_node.unwrap() orelse return true;
+    return mem.eql(u8, tree.getNodeSource(type_node), "type");
+}
+
 /// For a function that returns `type`, the operand of the `return` that ends it.
 /// Earlier returns are special cases, such as the one in `std.array_list.Aligned`.
 fn typeFunctionResult(decl: *const Decl) ?Node.Index {
@@ -467,10 +590,14 @@ fn typeFunctionResult(decl: *const Decl) ?Node.Index {
 /// The `///` lines before a declaration, without the slashes.
 fn docComment(arena: Allocator, decl: *const Decl) Allocator.Error![]const u8 {
     const tree = &decl.file.tree;
-    const end = tree.firstToken(decl.node);
-    var start = end;
-    while (start > 0 and tree.tokenTag(start - 1) == .doc_comment) start -= 1;
-    return joinDocTokens(arena, tree, start, end);
+    return joinDocTokens(arena, tree, firstDocToken(tree, decl.node), tree.firstToken(decl.node));
+}
+
+/// The first `///` line before `node`, or the start of `node` if there is none.
+fn firstDocToken(tree: *const Ast, node: Node.Index) Ast.TokenIndex {
+    var token = tree.firstToken(node);
+    while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
+    return token;
 }
 
 /// The `//!` lines at the start of a file or container, without the slashes.
@@ -501,6 +628,7 @@ fn joinDocTokens(arena: Allocator, tree: *const Ast, start: Ast.TokenIndex, end:
 
 /// One word or two that say what a declaration is.
 pub fn kind(decl: *const Decl) []const u8 {
+    if (decl.condition != null) return "conditional const";
     const target = decl.target.?;
     const tree = &target.file.tree;
     var fn_buffer: [1]Node.Index = undefined;
@@ -512,11 +640,19 @@ pub fn kind(decl: *const Decl) []const u8 {
     return namespace.file.tree.tokenSlice(namespace.file.tree.nodeMainToken(namespace.node));
 }
 
-/// Writes `file:line` relative to the `std` directory.
+/// Writes `file:line` relative to the `std` directory, or only `file` for a declaration
+/// that stands for a whole file.
 pub fn writeLocation(out: *Writer, decl: *const Decl) Writer.Error!void {
-    const tree = &decl.file.tree;
-    const start = tree.tokenStart(tree.firstToken(decl.node));
-    try out.print("{s}:{d}", .{ decl.file.path, mem.countScalar(u8, tree.source[0..start], '\n') + 1 });
+    if (decl.namespace) |namespace| {
+        // A function that returns a file is still a function.
+        if (namespace.node == .root and initExpression(decl) != null) return out.writeAll(namespace.file.path);
+    }
+    try writeNodeLocation(out, decl.file, decl.node);
+}
+
+fn writeNodeLocation(out: *Writer, file: *const File, node: Node.Index) Writer.Error!void {
+    const start = file.tree.tokenStart(file.tree.firstToken(node));
+    try out.print("{s}:{d}", .{ file.path, mem.countScalar(u8, file.tree.source[0..start], '\n') + 1 });
 }
 
 /// Writes a declaration on one line, without the body of a function or container.
@@ -539,6 +675,21 @@ pub fn writeSignature(out: *Writer, decl: *const Decl) Writer.Error!void {
     if (source.len <= max_value_bytes) return writeOneLine(out, source);
     try writeOneLine(out, @import("langref.zig").truncateUtf8(source, max_value_bytes));
     try out.writeAll(" ...");
+}
+
+/// Like `writeSignature`, but for the alias of a function it writes how to call it: the
+/// signature of the function, with the name of the alias.
+pub fn writeUsage(out: *Writer, decl: *const Decl) Writer.Error!void {
+    const target = decl.target.?;
+    const tree = &target.file.tree;
+    var fn_buffer: [1]Node.Index = undefined;
+    const function = tree.fullFnProto(&fn_buffer, target.node) orelse return writeSignature(out, decl);
+    const source = tree.getNodeSource(function.ast.proto_node);
+    const name_token = function.name_token.?;
+    const name_start = tree.tokenStart(name_token) - tree.tokenStart(tree.firstToken(function.ast.proto_node));
+    try writeOneLine(out, source[0..name_start]);
+    try out.print(" {s}", .{decl.name});
+    try writeOneLine(out, source[name_start + tree.tokenSlice(name_token).len ..]);
 }
 
 /// Joins the lines of `source` with spaces and drops the lines that are comments.
@@ -567,6 +718,16 @@ pub fn writeDecl(out: *Writer, name: []const u8, decl: *const Decl) Writer.Error
         try out.writeByte('\n');
     }
     if (decl.doc.len != 0) try out.print("\n{s}\n", .{decl.doc});
+    if (decl.condition) |condition| {
+        try out.writeAll("\nThe value depends on a compile-time condition. If it is a type, its members are not listed here.\n");
+        if (condition != target) {
+            try out.writeAll("The condition is at ");
+            try writeLocation(out, condition);
+            try out.writeAll(": ");
+            try writeSignature(out, condition);
+            try out.writeByte('\n');
+        }
+    }
 
     const namespace = decl.namespace orelse {
         try out.writeByte('\n');
@@ -589,22 +750,33 @@ pub fn writeDecl(out: *Writer, name: []const u8, decl: *const Decl) Writer.Error
     try writeMembers(out, namespace);
 }
 
+/// Less than `show` prints, so that the public members of an enum with thousands of
+/// tags still fit.
+const max_field_bytes = 35_000;
+
 fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
     const tree = &namespace.file.tree;
     var buffer: [2]Node.Index = undefined;
     var has_fields = false;
+    var fields_start: usize = 0;
+    var hidden_fields: usize = 0;
     for (containerMembers(tree, &buffer, namespace.node)) |member| {
         if (tree.fullContainerField(member) == null) continue;
+        const start = tree.tokenStart(firstDocToken(tree, member));
+        // Fields have no declarations between them, so this is the size of those before.
+        if (!has_fields) fields_start = start;
+        if (start - fields_start > max_field_bytes) {
+            hidden_fields += 1;
+            continue;
+        }
         if (!has_fields) try out.writeAll("\nFields:\n");
         has_fields = true;
-        var token = tree.firstToken(member);
-        while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
-        while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
-            try out.print("    {s}\n", .{mem.trimEnd(u8, tree.tokenSlice(token), "\r")});
-        }
-        try out.writeAll("    ");
-        try writeSource(out, tree, member);
+        try writeFieldSource(out, tree, member, "    ");
         try out.writeAll(",\n");
+    }
+
+    if (hidden_fields != 0) {
+        try out.print("    {d} more fields are not shown. Use show with the full name of a field.\n", .{hidden_fields});
     }
 
     var has_members = false;
@@ -613,11 +785,56 @@ fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
         if (!has_members) try out.writeAll("\nPublic members:\n");
         has_members = true;
         try out.writeAll("    ");
-        try writeSignature(out, member);
+        try writeUsage(out, member);
         const summary = firstLine(member.doc);
         if (summary.len != 0) try out.print("  // {s}", .{summary});
         try out.writeByte('\n');
     }
+}
+
+/// Writes the doc comment and the source of a field.
+fn writeFieldSource(out: *Writer, tree: *const Ast, field: Node.Index, indent: []const u8) Writer.Error!void {
+    var token = firstDocToken(tree, field);
+    while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
+        try out.print("{s}{s}\n", .{ indent, mem.trimEnd(u8, tree.tokenSlice(token), "\r") });
+    }
+    try out.writeAll(indent);
+    try writeSource(out, tree, field);
+}
+
+/// If the part of a name that was not found is a field, writes that field. Fields are
+/// not declarations, so the index has no entries for them.
+pub fn writeField(out: *Writer, found: Lookup) Writer.Error!bool {
+    const decl = found.decl orelse return false;
+    const namespace = decl.namespace orelse return false;
+    const name, const rest = mem.cutScalar(u8, found.missing, '.') orelse .{ found.missing, "" };
+    const field = findField(namespace, name) orelse return false;
+    try out.print("{s}.{s} (field, ", .{ found.name, name });
+    try writeNodeLocation(out, namespace.file, field);
+    try out.writeAll(")\n\n");
+    try writeFieldSource(out, &namespace.file.tree, field, "");
+    try out.writeByte('\n');
+    if (rest.len != 0) try out.print("\n\"{s}\" was not looked up, because it depends on the type of the field.\n", .{rest});
+    return true;
+}
+
+fn findField(namespace: *const Namespace, name: []const u8) ?Node.Index {
+    const tree = &namespace.file.tree;
+    var buffer: [2]Node.Index = undefined;
+    for (containerMembers(tree, &buffer, namespace.node)) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        // The parser cannot tell the enum tag `u8` from a tuple field of type `u8`.
+        if (field.ast.tuple_like and
+            (namespace.node == .root or tree.tokenTag(tree.nodeMainToken(namespace.node)) == .keyword_struct)) continue;
+        if (mem.eql(u8, unquoted(tree.tokenSlice(field.ast.main_token)), unquoted(name))) return member;
+    }
+    return null;
+}
+
+/// `enum` for `@"enum"`.
+fn unquoted(name: []const u8) []const u8 {
+    const inner = mem.cutPrefix(u8, name, "@\"") orelse return name;
+    return mem.trimEnd(u8, inner, "\"");
 }
 
 /// Writes the source of a node, moved left so that its first line has no indentation.
@@ -814,14 +1031,374 @@ test "writeDecl" {
         \\
     );
     try expectDecl(index, "std.os",
-        \\std.os (const, std.zig:12)
+        \\std.os (conditional const, std.zig:12)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
         \\
         \\pub const os = if (true) Io else json
         \\
     );
 }
 
-test "search prefers names, then short and current ones" {
+/// A library with only the files that one test needs.
+pub const TestFiles = struct {
+    files: []const struct { []const u8, [:0]const u8 },
+
+    pub fn read(loader: TestFiles, _: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
+        for (loader.files) |file| if (mem.eql(u8, file[0], path)) return file[1];
+        return null;
+    }
+};
+
+test "a value that depends on a condition is marked, and so are its aliases" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const system = if (true) struct {
+        \\    pub const AF = u8;
+        \\} else void;
+        \\pub const AF = system.AF;
+        \\pub const deep = system.a.b;
+        \\pub const Again = AF;
+        \\pub const State = system orelse void;
+        \\const Mode = enum { fast };
+        \\pub const mode = Mode.fast;
+        \\pub const limit: usize = if (true) 1 else 2;
+        \\pub const a = b.x;
+        \\pub const b = a.y;
+    }} });
+    for ([_][]const u8{ "std.system", "std.AF", "std.deep", "std.Again", "std.State" }) |name| {
+        try std.testing.expectEqualStrings("conditional const", kind(index.find(name).?));
+    }
+    for ([_][]const u8{ "std.mode", "std.limit", "std.a" }) |name| {
+        try std.testing.expectEqualStrings("const", kind(index.find(name).?));
+    }
+    try expectDecl(index, "std.AF",
+        \\std.AF (conditional const, std.zig:4)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
+        \\The condition is at std.zig:1: pub const system = if (true) struct { pub const AF = u8; } else void
+        \\
+        \\pub const AF = system.AF
+        \\
+    );
+}
+
+test "lookup reports how far a name could be followed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestLoader{});
+
+    const reader = index.lookup("std.Io.Reader.nope.x").?;
+    try std.testing.expectEqual(index.find("std.Io.Reader").?, reader.decl.?);
+    try std.testing.expectEqualStrings("std.Io.Reader", reader.name);
+    try std.testing.expectEqualStrings("nope.x", reader.missing);
+    const root = index.lookup("std.hidden").?;
+    try std.testing.expectEqual(null, root.decl);
+    try std.testing.expectEqualStrings("std", root.name);
+    try std.testing.expectEqualStrings("", index.lookup("std.Io.Reader").?.missing);
+    try std.testing.expectEqual(null, index.lookup("stdio.Reader"));
+}
+
+test "names of fields and members need no quotes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const Type = union(enum) {
+        \\    @"enum": u8,
+        \\    pub const @"error" = 1;
+        \\};
+        \\pub const Pair = struct { u8, Type };
+    }} });
+    try std.testing.expect(index.find("std.Type.@\"error\"") != null);
+    try std.testing.expectEqual(index.find("std.Type.@\"error\""), index.find("std.Type.error"));
+    const namespace = index.find("std.Type").?.namespace.?;
+    try std.testing.expect(findField(namespace, "enum") != null);
+    try std.testing.expectEqual(findField(namespace, "enum"), findField(namespace, "@\"enum\""));
+    // The fields of a tuple have no names, only types.
+    try std.testing.expectEqual(null, findField(index.find("std.Pair").?.namespace.?, "u8"));
+}
+
+test "an alias of a function has the signature of the function" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const start = impl.begin;
+        \\pub const List = impl.List;
+        \\pub const limit = impl.limit;
+        \\pub const impl = struct {
+        \\    pub inline fn begin(a: u8) void {
+        \\        _ = a;
+        \\    }
+        \\    pub fn List(comptime T: type) type {
+        \\        return struct { item: T };
+        \\    }
+        \\    pub const limit = 1;
+        \\};
+    }} });
+    for ([_][2][]const u8{
+        .{ "std.start", "pub inline fn start(a: u8) void" },
+        .{ "std.List", "pub fn List(comptime T: type) type" },
+        .{ "std.limit", "pub const limit = impl.limit" },
+        .{ "std.impl.begin", "pub inline fn begin(a: u8) void" },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena.allocator());
+        try writeUsage(&out.writer, index.find(case[0]).?);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
+    // `show` of the alias still says that it is one.
+    try expectDecl(index, "std.start",
+        \\std.start (function, std.zig:5)
+        \\Alias: pub const start = impl.begin
+        \\
+        \\pub inline fn begin(a: u8) void {
+        \\    _ = a;
+        \\}
+        \\
+    );
+}
+
+test "members are listed under the generic type and not under a use of it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const HmacMd5 = Hmac(u8);
+        \\pub const Strings = lists.Managed(u8);
+        \\pub const Only = Private(u8);
+        \\pub fn Hmac(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn update() void {}
+        \\    };
+        \\}
+        \\fn Private(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn run() void {}
+        \\    };
+        \\}
+        \\pub const lists = struct {
+        \\    /// Deprecated.
+        \\    pub fn Managed(comptime T: type) type {
+        \\        return struct {
+        \\            items: []T,
+        \\            pub fn append() void {}
+        \\        };
+        \\    }
+        \\};
+    }} });
+    for ([_][2][]const u8{
+        .{ "std.HmacMd5.update", "std.Hmac.update" },
+        .{ "std.Strings.append", "std.lists.Managed.append" },
+        .{ "std.Only.run", "std.Only.run" },
+    }) |case| {
+        const decl = index.find(case[0]).?;
+        const listed = for (index.entries) |entry| {
+            if (entry.decl == decl) break entry.name;
+        } else "nothing";
+        try std.testing.expectEqualStrings(case[1], listed);
+    }
+}
+
+test "the location of a file is the file and not its import" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{
+        .{
+            "std.zig",
+            \\pub const Reader = @import("Io/Reader.zig");
+            \\pub const Alias = Reader;
+            \\pub const Nested = Reader.Nested;
+            \\pub fn Generic() type {
+            \\    return @import("Io/Reader.zig");
+            \\}
+            \\pub const missing = @import("missing.zig");
+        },
+        .{
+            "Io/Reader.zig",
+            \\pub const Self = @This();
+            \\pub const Nested = struct {};
+        },
+    } });
+    for ([_][2][]const u8{
+        .{ "std.Reader", "Io/Reader.zig" },
+        .{ "std.Alias", "Io/Reader.zig" },
+        .{ "std.Reader.Self", "Io/Reader.zig" },
+        .{ "std.Nested", "Io/Reader.zig:2" },
+        .{ "std.Generic", "std.zig:4" },
+        .{ "std.missing", "std.zig:7" },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena.allocator());
+        try writeLocation(&out.writer, index.find(case[0]).?.target.?);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
+}
+
+test "@This, deprecated names, inherited doc comments and long values" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{
+        .{
+            "std.zig",
+            \\pub fn List(comptime T: type) type {
+            \\    return struct {
+            \\        pub const Self = @This();
+            \\        pub fn append(_: T) void {}
+            \\    };
+            \\}
+            \\/// Deprecated; there is no other name.
+            \\pub const old = @import("old.zig");
+            \\pub const go = impl.go;
+            \\const impl = struct {
+            \\    /// Starts everything.
+            \\    pub fn go() void {}
+            \\};
+            \\pub const long = "
+            ++ @as([200]u8, @splat('x')) ++ "\";",
+        },
+        .{ "old.zig", "pub fn run() void {}" },
+    } });
+
+    const append = index.find("std.List.append").?;
+    try std.testing.expectEqual(append, index.find("std.List.Self.append").?);
+
+    const run = index.find("std.old.run").?;
+    const listed = for (index.entries) |entry| {
+        if (entry.decl == run) break entry.name;
+    } else "nothing";
+    try std.testing.expectEqualStrings("std.old.run", listed);
+
+    try std.testing.expectEqualStrings("Starts everything.", index.find("std.go").?.doc);
+
+    var out: Writer.Allocating = .init(arena.allocator());
+    try writeSignature(&out.writer, index.find("std.long").?);
+    try std.testing.expectEqualStrings("pub const long = \"" ++ @as([142]u8, @splat('x')) ++ " ...", out.written());
+}
+
+/// A library in which several declarations compete for the same query.
+const SearchLoader = struct {
+    const source =
+        \\pub const list = struct {
+        \\    pub const add = List.add;
+        \\    pub const Reexport = names.Original;
+        \\};
+        \\pub const heap = struct {
+        \\    pub const allocator = 1;
+        \\    /// Deprecated; use the other one.
+        \\    pub fn pageSize() void {}
+        \\};
+        \\pub const mem = struct {
+        \\    pub const Allocator = struct {
+        \\        pub fn alloc() void {}
+        \\    };
+        \\    pub fn splitScalar() void {}
+        \\};
+        \\pub const Deep = struct {
+        \\    pub const List = struct {
+        \\        pub fn insert() void {}
+        \\    };
+        \\};
+        \\pub const BigList = struct {
+        \\    pub fn append() void {}
+        \\    pub fn addSlice() void {}
+        \\};
+        \\pub const List = struct {
+        \\    pub fn append() void {}
+        \\    pub fn add() void {}
+        \\    /// Puts a string at a position.
+        \\    pub fn insert() void {}
+        \\};
+        \\pub const process = struct {
+        \\    pub fn pageSize() void {}
+        \\};
+        \\pub const names = struct {
+        \\    pub fn Original() void {}
+        \\    pub fn get() void {}
+        \\    pub fn print() void {}
+        \\    pub fn string() void {}
+        \\    /// How to do it with a string, in a few words.
+        \\    pub fn first() void {}
+        \\    /// How to print a string to a file.
+        \\    pub fn second() void {}
+        \\    /// A string to print.
+        \\    pub fn third() void {}
+        \\};
+        \\pub const File = struct {
+        \\    pub fn stdout() void {}
+        \\};
+    ;
+
+    pub fn read(_: SearchLoader, _: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
+        return if (mem.eql(u8, path, "std.zig")) source else null;
+    }
+};
+
+fn expectBetter(index: StdIndex, query: []const u8, better: []const u8, worse: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const matches = try index.search(arena.allocator(), query, 100);
+    try std.testing.expectEqualStrings(better, matches[0].entry.name);
+    for (matches) |candidate| {
+        if (mem.eql(u8, candidate.entry.name, worse)) return;
+    }
+    return error.TestCompetitorNotFound;
+}
+
+test "search order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), SearchLoader{});
+
+    // In each case one rule decides, and without it the second name wins.
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        // A type wins over a value, in any case.
+        .{ "allocator", "std.mem.Allocator", "std.heap.allocator" },
+        // A current declaration wins over a deprecated one.
+        .{ "pageSize", "std.process.pageSize", "std.heap.pageSize" },
+        // A short name wins over a deep one.
+        .{ "insert", "std.List.insert", "std.Deep.List.insert" },
+        // A name that the query explains completely wins.
+        .{ "add", "std.List.add", "std.BigList.addSlice" },
+        .{ "List append", "std.List.append", "std.BigList.append" },
+        // A rare word wins over a common one.
+        .{ "split string", "std.mem.splitScalar", "std.names.string" },
+        // Common words do not hide the name, and no word is required.
+        .{ "how do I append to a List", "std.List.append", "std.names.first" },
+        .{ "std.List(u8).append", "std.List.append", "std.BigList.append" },
+        // The member wins over the type that contains the same letters.
+        .{ "Allocator alloc", "std.mem.Allocator.alloc", "std.mem.Allocator" },
+        // `std` is not a match for "stdout", although it is the start of it.
+        .{ "print to stdout", "std.File.stdout", "std.names.print" },
+        // A name that does not exist leads to a similar one through its parts.
+        .{ "File.getStdOut", "std.File.stdout", "std.names.get" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("query: {s}\n", .{case[0]});
+        try expectBetter(index, case[0], case[1], case[2]);
+    }
+}
+
+test "search lists a declaration once, under the best name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), SearchLoader{});
+
+    // The limit counts different declarations.
+    const matches = try index.search(arena.allocator(), "List add", 2);
+    try std.testing.expectEqual(2, matches.len);
+    try std.testing.expectEqualStrings("std.List.add", matches[0].entry.name);
+    try std.testing.expectEqualStrings("std.BigList.addSlice", matches[1].entry.name);
+    // An alias is not hidden if the query asks for it.
+    const alias = try index.search(arena.allocator(), "Reexport", 10);
+    try std.testing.expectEqual(1, alias.len);
+    try std.testing.expectEqualStrings("std.list.Reexport", alias[0].entry.name);
+}
+
+test "search finds names and doc comments" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const index: StdIndex = try .build(arena.allocator(), TestLoader{});
@@ -839,6 +1416,7 @@ test "search prefers names, then short and current ones" {
         const matches = try index.search(arena.allocator(), case[0], 1);
         try std.testing.expectEqualStrings(case[1], matches[0].entry.name);
     }
-    try std.testing.expectEqual(0, (try index.search(arena.allocator(), "zebra", 5)).len);
-    try std.testing.expectEqual(0, (try index.search(arena.allocator(), " . ", 5)).len);
+    for ([_][]const u8{ "zebra", " . ", "_", "zebra_crossing" }) |query| {
+        try std.testing.expectEqual(0, (try index.search(arena.allocator(), query, 5)).len);
+    }
 }

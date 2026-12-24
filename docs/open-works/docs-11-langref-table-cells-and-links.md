@@ -1,7 +1,7 @@
 # Language reference text: tables with code or lists in a cell break into many lines
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/langref.zig:264-319` (`Renderer.tag`: `.pre` at 298-308, `.li` at 270-277, `.td` at 291-297, `.ul, .ol` at 266-269)
 
 ## Problem
@@ -70,3 +70,25 @@ table is one of the sections that a beginner opens first.
 - Count the items of an `<ol>` and write `1.`, `2.` as the marker.
 - For a link whose `href` starts with `http`, write the address in parentheses
   after the text.
+
+## Resolution
+
+- **Tables.** One general rule in `Renderer`: inside a cell each line break is written
+  as `<br>`, as is usual in Markdown, and each line of a code block is inline code.
+  `; ` as separator, as proposed above, was not used, because many of the code lines
+  end with a semicolon.
+- **Ordered lists** have the markers `1.`, `2.`, also when they are nested or contain
+  another list.
+- **External links** are followed by their address in parentheses. Links inside the
+  document stay as they were.
+
+```
+| Addition | `a + b`<br>`a += b` | - Integers<br>- Floats | - Can cause overflow for integers.<br>- Invokes Peer Type Resolution for the operands.<br>- See also @addWithOverflow. | `2 + 5 == 7` |
+```
+
+"Table of Operators" went from 284 to 41 lines and "Keyword Reference" from 237 to 48;
+the sizes in bytes are about 2% smaller. 17 of the 352 sections changed. All 352 were
+compared with an independent conversion, and no text is missing.
+
+A `|` inside inline code is not escaped, so `a || b` is copied correctly from a cell.
+The addresses are part of the text, so `search_langref` also matches words in them.

@@ -8,20 +8,35 @@ const StdIndex = @import("std_index.zig").StdIndex;
 
 pub const Docs = struct {
     zig_version: []const u8,
+    /// Has no sections if `langref_problem` is set.
     langref: Langref,
+    /// Why the language reference is not available, as a text for the user and the
+    /// model. Null if it was loaded.
+    langref_problem: ?[]const u8 = null,
     std_index: StdIndex,
 
     /// Asks the `zig` in PATH where its files are, so the documentation always
     /// belongs to the active compiler. Everything is allocated in `arena`.
     pub fn load(arena: Allocator, io: Io) !Docs {
         const env = try zigEnv(arena, io);
-        const html = try readLangref(arena, io, env.lib_dir);
-        var std_dir = try Io.Dir.cwd().openDir(io, env.std_dir, .{});
+        // Packages of Zig can lack this file, and its format can change. The standard
+        // library is the more useful part and does not depend on it.
+        const langref, const langref_problem = try loadLangref(arena, io, env.lib_dir);
+        if (langref_problem) |problem| std.log.warn("{s}", .{problem});
+        var std_dir = Io.Dir.cwd().openDir(io, env.std_dir, .{}) catch |err| {
+            std.log.err("cannot open {s}: {t}", .{ env.std_dir, err });
+            return err;
+        };
         defer std_dir.close(io);
+        const std_index = StdIndex.build(arena, DirLoader{ .io = io, .dir = std_dir }) catch |err| {
+            std.log.err("cannot index {s}: {t}", .{ env.std_dir, err });
+            return err;
+        };
         return .{
             .zig_version = env.version,
-            .langref = try .parse(arena, html),
-            .std_index = try .build(arena, DirLoader{ .io = io, .dir = std_dir }),
+            .langref = langref,
+            .langref_problem = langref_problem,
+            .std_index = std_index,
         };
     }
 
@@ -93,16 +108,62 @@ const langref_paths = [_][]const u8{
     "../../doc/langref.html",
 };
 
-fn readLangref(arena: Allocator, io: Io, lib_dir: []const u8) ![]const u8 {
+/// Returns the language reference, or an empty one and the reason for that.
+fn loadLangref(arena: Allocator, io: Io, lib_dir: []const u8) Allocator.Error!struct { Langref, ?[]const u8 } {
+    const empty: Langref = .{ .sections = &.{} };
     for (langref_paths) |relative| {
         const path = try std.fs.path.join(arena, &.{ lib_dir, relative });
-        return Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+        const html = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return err,
+            error.OutOfMemory => |e| return e,
+            else => return .{ empty, try std.fmt.allocPrint(arena, "cannot read {s}: {t}", .{ path, err }) },
         };
+        const langref = Langref.parse(arena, html) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.UnexpectedLangrefFormat => return .{ empty, try std.fmt.allocPrint(arena, "{s} has an unknown format", .{path}) },
+        };
+        return .{ langref, null };
     }
-    std.log.err("no doc/langref.html near {s}", .{lib_dir});
-    return error.LangrefNotFound;
+    return .{ empty, try std.fmt.allocPrint(arena, "no doc/langref.html near {s}", .{lib_dir}) };
+}
+
+test "the language reference is found in both layouts, and is optional" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const html = @import("langref.zig").test_html;
+    try tmp.dir.createDirPath(io, "tarball/lib");
+    try tmp.dir.createDirPath(io, "tarball/doc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tarball/doc/langref.html", .data = html });
+    try tmp.dir.createDirPath(io, "homebrew/lib/zig");
+    try tmp.dir.createDirPath(io, "homebrew/doc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "homebrew/doc/langref.html", .data = html });
+    try tmp.dir.createDirPath(io, "other/lib");
+    try tmp.dir.createDirPath(io, "other/doc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/doc/langref.html", .data = "<html></html>" });
+    // Two levels deep, so that no path above the temporary directory is tried.
+    try tmp.dir.createDirPath(io, "none/lib/zig");
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const cases = [_]struct { []const u8, usize, ?[]const u8 }{
+        .{ "tarball/lib", 4, null },
+        .{ "homebrew/lib/zig", 4, null },
+        .{ "other/lib", 0, "{lib}/../doc/langref.html has an unknown format" },
+        .{ "none/lib/zig", 0, "no doc/langref.html near {lib}" },
+    };
+    for (cases) |case| {
+        const lib_dir = try std.fs.path.join(arena, &.{ root, case[0] });
+        const langref, const problem = try loadLangref(arena, io, lib_dir);
+        try std.testing.expectEqual(case[1], langref.sections.len);
+        const expected = case[2] orelse {
+            try std.testing.expectEqual(null, problem);
+            continue;
+        };
+        try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena, expected, "{lib}", lib_dir), problem.?);
+    }
 }
 
 test "zig env output" {

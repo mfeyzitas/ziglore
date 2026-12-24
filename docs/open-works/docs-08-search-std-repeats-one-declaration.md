@@ -1,7 +1,7 @@
 # `search_std` lists one declaration several times, once for each alias
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:98-117` (`search` has no check for equal targets)
 
 ## Problem
@@ -47,3 +47,9 @@ type that `std.zig` re-exports.
 After the sort in `search`, skip a match whose `entry.decl.target` is equal to the
 target of a match that is already in the result. The sort order already puts the
 shorter name first. Stop when `limit` matches are collected.
+
+## Resolution
+
+As suggested: after the sort, `search` skips a match whose target is already in the
+result. The name that fits the query best stays, so a query for the name of an alias
+still finds that alias.

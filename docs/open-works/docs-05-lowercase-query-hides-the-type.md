@@ -1,7 +1,7 @@
 # A lower-case query puts small functions above the main type
 
 - Severity: medium
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:131-134` (110 points for the same case, 100 for another case), `src/std_index.zig:152` (the only other term is depth)
 
 ## Problem
@@ -60,3 +60,10 @@ Tested on a copy of the source, with these 2 changes in `scoreEntry`:
 Result of the trial: the first hit is `std.mem.Allocator` for `allocator`,
 `std.Random` for `random`, `std.Io.Reader` for `reader` and `std.Io` for `io`. The
 first hits for `print`, `append` and `eql` did not change. `zig build test` passed.
+
+## Resolution
+
+The new ranking of docs-02 fixes this issue too. Case does not count at all, and a
+declaration that has members gets 10 % more. `std.mem.Allocator`, `std.Random`,
+`std.Io.Reader` and `std.Io` are the first result for `allocator`, `random`, `reader`
+and `io`.
