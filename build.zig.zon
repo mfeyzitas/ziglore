@@ -1,0 +1,14 @@
+.{
+    .name = .ziglore,
+    .version = "0.1.0",
+    // Identifies this package together with `name`. Never change it; a fork must
+    // generate its own.
+    .fingerprint = 0xc337efd18dfd0cd0, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
