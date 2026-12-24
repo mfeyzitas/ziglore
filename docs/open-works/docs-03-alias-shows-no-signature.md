@@ -1,7 +1,7 @@
 # A re-exported function shows the alias line, not its signature
 
 - Severity: medium
-- Status: open
+- Status: fixed
 - Location: `src/tools.zig:117` (`writeSignature(out, decl)` in `writeMatch`), `src/std_index.zig:616` (the same call in `writeMembers`)
 
 ## Problem
@@ -54,3 +54,11 @@ function, write the signature of the target. The alias line adds nothing there,
 because the header already gives the public name and the real location. Keep the
 alias line for `show` of the alias itself (`src/std_index.zig:564-568` does this
 already).
+
+## Resolution
+
+`search_std` and the member lists of `show` write the signature of the function, with
+the name of the alias, because that is the name to call: `pub const lastIndexOfAny =
+findLastAny` becomes `pub fn lastIndexOfAny(comptime T: type, ...) ?usize`. In 104 of
+the 513 aliases the two names differ. `show` of the alias itself still has the
+line "Alias: ...".

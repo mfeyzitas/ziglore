@@ -1,7 +1,7 @@
 # Members of a conditional declaration are reported as missing
 
 - Severity: high
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:274-288` (`followAliases` stops), `src/std_index.zig:314-360` (`resolve` returns null for `if` and `switch`), `src/std_index.zig:510` (`kind` prints `const`), `src/tools.zig:136-139` (the "Nothing is named" message), `src/tools.zig:103-105` (the "No public declaration" message)
 
 ## Problem
@@ -102,3 +102,22 @@ Linux and Windows constants, so a model on macOS gets a wrong name with no warni
    `switch`, and show them as alternatives with the text of their condition. This
    makes `READ`, `EXIT` and `INET6` searchable. It does not need compile-time
    evaluation.
+
+## Resolution
+
+Parts 1 and 2 are done.
+
+- A declaration whose value is an `if`, `switch` or `orelse`, or a path through one
+  (`system.AF`), has the kind `conditional const`. `show` says that its members are not
+  listed, and for a path also where the condition is.
+- `StdIndex.lookup` returns how far a name could be followed. If it stops at a
+  declaration without known members, `show` answers "std.posix.AF exists, but its
+  members cannot be listed, so "INET6" can exist too" and prints that declaration.
+  This also covers values such as `std.testing.allocator` and error sets.
+
+A declaration with a type annotation other than `type` is a value and is not marked.
+
+Part 3 stays open: the containers inside the branches are not indexed, so `search_std`
+does not find `INET6` in `std.c.AF`. One declaration would need several namespaces, and
+both `find` and the entry names assume that it has one. `show std.c.AF` prints all
+branches in full.

@@ -47,7 +47,7 @@ pub const definitions = .{
     },
     .{
         .name = "show",
-        .description = "Show one item in full, by the name that search_std or search_langref returned. For a function: its documentation and source. For a type or file: its documentation, fields and public members.",
+        .description = "Show one item in full, by the name that search_std or search_langref returned, or as code names it. For a function: its documentation and source. For a type or file: its documentation, fields and public members.",
         .inputSchema = .{
             .type = "object",
             .properties = .{
@@ -114,31 +114,83 @@ fn writeMatch(out: *Writer, match: std_index.Match) Writer.Error!void {
     try out.print("{s} ({s}, ", .{ match.entry.name, std_index.kind(decl) });
     try std_index.writeLocation(out, decl.target.?);
     try out.writeAll(")\n    ");
-    try std_index.writeSignature(out, decl);
+    try std_index.writeUsage(out, decl);
     try out.writeByte('\n');
     const summary = std_index.firstLine(decl.doc);
     if (summary.len != 0) try out.print("    {s}\n", .{summary});
 }
 
 fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
-    const name = nonEmptyString(arguments, "name") orelse return missing("name");
-    var out: Writer.Allocating = .init(arena);
+    const given = nonEmptyString(arguments, "name") orelse return missing("name");
+    const name = try withoutArguments(arena, given);
+    if (docs.std_index.lookup(name)) |found| return showStd(arena, docs, found);
 
-    if (docs.std_index.find(name)) |decl| {
-        std_index.writeDecl(&out.writer, name, decl) catch return error.OutOfMemory;
-        const full = out.written();
-        const text = langref.truncateUtf8(full, max_result_bytes);
-        if (text.len == full.len) return .{ .text = full };
-        return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n[Cut: the first {d} of {d} bytes are shown. Use show with the full name of one member.]", .{ text, text.len, full.len }) };
+    if (docs.langref.find(std.mem.cutPrefix(u8, name, langref_prefix) orelse name)) |section| {
+        var out: Writer.Allocating = .init(arena);
+        writeSection(&out.writer, docs, section) catch return error.OutOfMemory;
+        return .{ .text = out.written() };
     }
 
-    const id = std.mem.cutPrefix(u8, name, langref_prefix) orelse name;
-    const section = docs.langref.find(id) orelse return .{
-        .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_std or search_langref to find the name.", .{name}),
+    // Users write `mem.eql` as often as `std.mem.eql`.
+    const std_name = try std.mem.concat(arena, u8, &.{ "std.", name });
+    const found = docs.std_index.lookup(std_name).?;
+    if (found.decl != null) return showStd(arena, docs, found);
+    return .{
+        .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_std or search_langref to find the name.", .{given}),
         .is_error = true,
     };
-    writeSection(&out.writer, docs, section) catch return error.OutOfMemory;
-    return .{ .text = out.written() };
+}
+
+fn showStd(arena: Allocator, docs: *const Docs, found: std_index.Lookup) !Result {
+    var out: Writer.Allocating = .init(arena);
+    if (found.missing.len != 0) {
+        if (std_index.writeField(&out.writer, found) catch return error.OutOfMemory) return .{ .text = out.written() };
+        if (found.decl == null or found.decl.?.namespace != null) return .{
+            .text = try std.fmt.allocPrint(arena, "{s} has no public declaration or field \"{s}\". Use show with {s} to see what it has, or search_std to find the name.", .{
+                found.name, std.mem.sliceTo(found.missing, '.'), found.name,
+            }),
+            .is_error = true,
+        };
+        out.writer.print("{s} exists, but its members cannot be listed, so \"{s}\" can exist too. This is {s}:\n\n", .{
+            found.name, found.missing, found.name,
+        }) catch return error.OutOfMemory;
+    }
+    if (found.decl) |decl| {
+        std_index.writeDecl(&out.writer, found.name, decl) catch return error.OutOfMemory;
+    } else {
+        docs.std_index.writeRoot(&out.writer) catch return error.OutOfMemory;
+    }
+    const full = out.written();
+    if (full.len <= max_result_bytes) return .{ .text = full };
+
+    const text = full[0 .. std.mem.findScalarLast(u8, full[0..max_result_bytes], '\n') orelse 0];
+    var cut: Writer.Allocating = .init(arena);
+    writeCut(&cut.writer, found, text, full.len) catch return error.OutOfMemory;
+    return .{ .text = cut.written() };
+}
+
+/// Writes `text`, the start of a result that is too long, and how to get the rest.
+fn writeCut(out: *Writer, found: std_index.Lookup, text: []const u8, full_len: usize) Writer.Error!void {
+    try out.print("{s}\n\n[Cut: the first {d} of {d} bytes are shown. ", .{ text, text.len, full_len });
+    if (found.decl) |decl| if (decl.namespace == null) {
+        try out.writeAll("The source is at ");
+        try std_index.writeLocation(out, decl.target.?);
+        return out.writeAll(" in the standard library.]");
+    };
+    try out.print("Use search_std to find the other members of {s}, then show with the full name of one member.]", .{found.name});
+}
+
+/// Removes each `(...)`, so that `std.ArrayList(u8).append(gpa, 1)` gives the name of
+/// the function that this code calls.
+fn withoutArguments(arena: Allocator, name: []const u8) ![]const u8 {
+    var result: std.ArrayList(u8) = .empty;
+    var depth: usize = 0;
+    for (name) |byte| switch (byte) {
+        '(' => depth += 1,
+        ')' => depth -|= 1,
+        else => if (depth == 0) try result.append(arena, byte),
+    };
+    return result.items;
 }
 
 fn writeSection(out: *Writer, docs: *const Docs, section: *const langref.Section) Writer.Error!void {
@@ -242,6 +294,125 @@ test "show" {
     try expectCall("show",
         \\{"name":"zebra"}
     , .{ .text = "Nothing is named \"zebra\". Use search_std or search_langref to find the name.", .is_error = true });
+}
+
+test "show never denies a name that it only could not follow" {
+    try expectCall("show",
+        \\{"name":"std.os.Reader.read"}
+    , .{ .text =
+        \\std.os exists, but its members cannot be listed, so "Reader.read" can exist too. This is std.os:
+        \\
+        \\std.os (conditional const, std.zig:12)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
+        \\
+        \\pub const os = if (true) Io else json
+        \\
+    });
+    try expectCall("show",
+        \\{"name":"std.Io.nope"}
+    , .{ .text = "std.Io has no public declaration or field \"nope\". Use show with std.Io to see what it has, or search_std to find the name.", .is_error = true });
+    try expectCall("show",
+        \\{"name":"std.nope.x"}
+    , .{ .text = "std has no public declaration or field \"nope\". Use show with std to see what it has, or search_std to find the name.", .is_error = true });
+}
+
+test "show finds fields and names with arguments" {
+    try expectCall("show",
+        \\{"name":"std.ArrayList(std.ArrayList(u8)).items"}
+    , .{ .text = "std.ArrayList.items (field, array_list.zig:14)\n\n/// The contents.\nitems: []T\n" });
+    try expectCall("show",
+        \\{"name":"std.json.Value.null"}
+    , .{ .text = "std.json.Value.null (field, json/dynamic.zig:3)\n\nnull\n" });
+    try expectCall("show",
+        \\{"name":"std.ArrayList.items.len"}
+    , .{ .text = "std.ArrayList.items (field, array_list.zig:14)\n\n/// The contents.\nitems: []T\n\n\"len\" was not looked up, because it depends on the type of the field.\n" });
+    try expectCall("show",
+        \\{"name":"std.Io.Reader.read()"}
+    , .{ .text = "std.Io.Reader.read (function, Io/Reader.zig:5)\n\npub fn read() void {}\n" });
+    try expectCall("show",
+        \\{"name":"@addWithOverflow(a, b)"}
+    , .{ .text = "@addWithOverflow (Zig 0.0.0 language reference)\n\nPerforms `a + b`." });
+}
+
+/// What `show` prints about a library with only the file `std.zig`.
+fn showFrom(arena: Allocator, source: [:0]const u8, name: []const u8) ![]const u8 {
+    var docs: Docs = try .forTesting(arena);
+    docs.std_index = try .build(arena, std_index.TestFiles{ .files = &.{.{ "std.zig", source }} });
+    var arguments: json.ObjectMap = .empty;
+    try arguments.put(arena, "name", .{ .string = name });
+    return (try show(arena, &docs, arguments)).text;
+}
+
+/// More lines than fit in one result.
+fn manyLines(arena: Allocator, comptime format: []const u8) ![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    for (0..max_result_bytes / format.len * 2) |i| try out.writer.print(format, .{i});
+    return out.written();
+}
+
+test "show accepts std itself and names without std" {
+    for ([_][]const u8{ "{\"name\":\"std.json.Value\"}", "{\"name\":\"json.Value\"}" }) |arguments| {
+        try expectCall("show", arguments, .{ .text =
+            \\std.json.Value (union, json/dynamic.zig:1)
+            \\Alias: pub const Value = @import("json/dynamic.zig").Value
+            \\
+            \\Any JSON value.
+            \\
+            \\pub const Value = union(enum)
+            \\
+            \\Fields:
+            \\    null,
+            \\
+            \\Public members:
+            \\    pub fn dump() void
+            \\
+        });
+    }
+    try expectCall("show",
+        \\{"name":"Io.nope"}
+    , .{ .text = "std.Io has no public declaration or field \"nope\". Use show with std.Io to see what it has, or search_std to find the name.", .is_error = true });
+    try expectCall("show",
+        \\{"name":"langref:json"}
+    , .{ .text = "Nothing is named \"langref:json\". Use search_std or search_langref to find the name.", .is_error = true });
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "std (file, std.zig)\n\nPublic members:\n    pub const a = 1\n",
+        try showFrom(arena, "pub const a = 1;", "std"),
+    );
+}
+
+test "a cut list of members says how to find the others" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = try std.mem.concatWithSentinel(arena, u8, &.{ "pub const big = struct {\n", try manyLines(arena, "pub const member_{d} = 1;\n"), "};" }, 0);
+    const text = try showFrom(arena, source, "std.big");
+    try std.testing.expect(text.len < max_result_bytes + 300);
+    try std.testing.expectStringEndsWith(text, " bytes are shown. Use search_std to find the other members of std.big, then show with the full name of one member.]");
+}
+
+test "a cut function names its source, and a cut enum keeps its members" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body = try manyLines(arena, "    call({d});\n");
+    const function = try showFrom(arena, try std.mem.concatWithSentinel(arena, u8, &.{ "\npub fn long() void {\n", body, "}" }, 0), "std.long");
+    try std.testing.expect(function.len < max_result_bytes + 300);
+    // The cut is at the end of a line.
+    try std.testing.expect(std.mem.find(u8, function, ");\n\n[Cut: ") != null);
+    try std.testing.expectStringEndsWith(function, " bytes are shown. The source is at std.zig:2 in the standard library.]");
+
+    const tags = try manyLines(arena, "    tag_{d},\n");
+    const large_enum = try showFrom(arena, try std.mem.concatWithSentinel(arena, u8, &.{ "pub const Code = enum {\n", tags, "    pub fn text() void {}\n};" }, 0), "std.Code");
+    try std.testing.expect(large_enum.len < max_result_bytes);
+    try std.testing.expect(std.mem.find(u8, large_enum, "    tag_0,\n") != null);
+    try std.testing.expect(std.mem.find(u8, large_enum, " more fields are not shown. Use show with the full name of a field.\n") != null);
+    try std.testing.expectStringEndsWith(large_enum, "Public members:\n    pub fn text() void\n");
 }
 
 test "bad arguments are tool errors, and an unknown tool is null" {

@@ -1,7 +1,7 @@
 # `show` gives the model little help after a near miss or a cut
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/tools.zig:50` (description of `show`), `src/tools.zig:127` (lookup), `src/tools.zig:132` (cut message), `src/tools.zig:137` (error message)
 
 ## Problem
@@ -61,3 +61,12 @@ declaration does not exist.
 - Make `std` resolve to the root file.
 - Change the cut message to: "Use search_std to find the other members of <name>,
   then show with the full name of one member."
+
+## Resolution
+
+- A name that is neither in `std` nor in the language reference is tried again with
+  `std.` in front. The language reference goes first, so `log` is `@log`, and
+  `std.log` needs its full name. `C` and `debug` are the only other names of this kind.
+- `show std` lists the public members of `std.zig`.
+- The message after a cut list names `search_std` as the way to the other members.
+  docs-10 covers the items that have no members.
