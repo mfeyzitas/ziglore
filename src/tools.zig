@@ -124,13 +124,24 @@ fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result 
     const name = nonEmptyString(arguments, "name") orelse return missing("name");
     var out: Writer.Allocating = .init(arena);
 
-    if (docs.std_index.find(name)) |decl| {
-        std_index.writeDecl(&out.writer, name, decl) catch return error.OutOfMemory;
+    if (docs.std_index.lookup(name)) |found| if (found.decl) |decl| {
+        if (found.missing.len != 0) {
+            if (decl.namespace != null) return .{
+                .text = try std.fmt.allocPrint(arena, "{s} has no public declaration \"{s}\". Use show with {s} to see what it has, or search_std to find the name.", .{
+                    found.name, std.mem.sliceTo(found.missing, '.'), found.name,
+                }),
+                .is_error = true,
+            };
+            out.writer.print("{s} exists, but its members cannot be listed, so \"{s}\" can exist too. This is {s}:\n\n", .{
+                found.name, found.missing, found.name,
+            }) catch return error.OutOfMemory;
+        }
+        std_index.writeDecl(&out.writer, found.name, decl) catch return error.OutOfMemory;
         const full = out.written();
         const text = langref.truncateUtf8(full, max_result_bytes);
         if (text.len == full.len) return .{ .text = full };
         return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n[Cut: the first {d} of {d} bytes are shown. Use show with the full name of one member.]", .{ text, text.len, full.len }) };
-    }
+    };
 
     const id = std.mem.cutPrefix(u8, name, langref_prefix) orelse name;
     const section = docs.langref.find(id) orelse return .{
@@ -242,6 +253,27 @@ test "show" {
     try expectCall("show",
         \\{"name":"zebra"}
     , .{ .text = "Nothing is named \"zebra\". Use search_std or search_langref to find the name.", .is_error = true });
+}
+
+test "show never denies a name that it only could not follow" {
+    try expectCall("show",
+        \\{"name":"std.os.Reader.read"}
+    , .{ .text =
+        \\std.os exists, but its members cannot be listed, so "Reader.read" can exist too. This is std.os:
+        \\
+        \\std.os (conditional const, std.zig:12)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
+        \\
+        \\pub const os = if (true) Io else json
+        \\
+    });
+    try expectCall("show",
+        \\{"name":"std.Io.nope"}
+    , .{ .text = "std.Io has no public declaration \"nope\". Use show with std.Io to see what it has, or search_std to find the name.", .is_error = true });
+    try expectCall("show",
+        \\{"name":"std.nope.x"}
+    , .{ .text = "Nothing is named \"std.nope.x\". Use search_std or search_langref to find the name.", .is_error = true });
 }
 
 test "bad arguments are tool errors, and an unknown tool is null" {

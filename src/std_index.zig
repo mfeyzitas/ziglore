@@ -7,7 +7,8 @@
 //! four kinds of expression: an `@import`, a path such as `a.b.c`, a container such as
 //! `struct {...}`, and a call to a function that ends with `return` of one of these.
 //! Anything else, such as `if (builtin.os.tag == ...)`, needs real compile-time
-//! evaluation. Such a declaration is listed, but not followed.
+//! evaluation. Such a declaration is listed, but not followed. The members that it can
+//! have are unknown here, so nothing may claim that they do not exist.
 
 const std = @import("std");
 const mem = std.mem;
@@ -51,11 +52,24 @@ const Decl = struct {
     target: ?*const Decl = null,
     /// The doc comment, or that of the target or the file if there is none here.
     doc: []const u8 = "",
+    /// The declaration whose `if` or `switch` decides what this one is. It is this one,
+    /// or `system` for `system.AF`. Null if the value does not depend on a condition.
+    condition: ?*const Decl = null,
 };
 
 const Entry = struct {
     name: []const u8,
     decl: *const Decl,
+};
+
+/// How far a name could be followed.
+pub const Lookup = struct {
+    /// The last declaration that was found. Null stands for `std` itself.
+    decl: ?*const Decl,
+    /// The part of the name that leads to `decl`.
+    name: []const u8,
+    /// The rest of the name. Empty if all of it was found.
+    missing: []const u8,
 };
 
 pub const Match = struct {
@@ -79,15 +93,21 @@ pub const StdIndex = struct {
 
     /// Finds a public declaration by a full name that starts with `std.`.
     pub fn find(index: StdIndex, name: []const u8) ?*const Decl {
+        const found = index.lookup(name) orelse return null;
+        return if (found.missing.len == 0) found.decl else null;
+    }
+
+    /// Follows a full name as far as possible. Null if it does not start with `std`.
+    pub fn lookup(index: StdIndex, name: []const u8) ?Lookup {
         var segments = mem.splitScalar(u8, name, '.');
         if (!mem.eql(u8, segments.first(), "std")) return null;
-        var namespace = index.root;
-        var found: ?*const Decl = null;
+        var found: Lookup = .{ .decl = null, .name = "std", .missing = segments.rest() };
         while (segments.next()) |segment| {
-            if (found) |decl| namespace = decl.namespace orelse return null;
-            const decl = namespace.members.get(segment) orelse return null;
-            if (!decl.is_pub) return null;
-            found = decl;
+            const namespace = if (found.decl) |decl| decl.namespace orelse break else index.root;
+            const decl = namespace.members.get(segment) orelse break;
+            if (!decl.is_pub) break;
+            const end = segments.index orelse name.len + 1;
+            found = .{ .decl = decl, .name = name[0 .. end - 1], .missing = segments.rest() };
         }
         return found;
     }
@@ -269,6 +289,27 @@ fn Builder(comptime Loader: type) type {
             if (decl.doc.len == 0) if (decl.namespace) |namespace| {
                 decl.doc = try containerDoc(b.arena, namespace);
             };
+            if (decl.namespace == null) decl.condition = try b.conditionOf(target);
+        }
+
+        /// The declaration with a condition that keeps `start` from being followed, if
+        /// that is the reason.
+        fn conditionOf(b: *Self, start: *Decl) Allocator.Error!?*const Decl {
+            var decl = start;
+            // Like `followAliases`, this must also end for invalid code.
+            for (0..32) |_| {
+                if (hasConditionalValue(decl)) return decl;
+                const tree = &decl.file.tree;
+                var node = initExpression(decl) orelse return null;
+                // `system.AF` is unknown because `system` is.
+                const object = while (tree.nodeTag(node) == .field_access) {
+                    node, _ = tree.nodeData(node).node_and_token;
+                    if (try b.resolve(decl.parent, node)) |ref| break ref;
+                } else return null;
+                if (object != .decl) return null;
+                decl = try b.followAliases(object.decl);
+            }
+            return null;
         }
 
         fn followAliases(b: *Self, start: *Decl) Allocator.Error!*Decl {
@@ -446,6 +487,18 @@ fn initExpression(decl: *const Decl) ?Node.Index {
     return variable.ast.init_node.unwrap();
 }
 
+/// Whether a condition decides the value, and that value can be a type.
+fn hasConditionalValue(decl: *const Decl) bool {
+    const tree = &decl.file.tree;
+    const variable = tree.fullVarDecl(decl.node) orelse return false;
+    switch (tree.nodeTag(variable.ast.init_node.unwrap() orelse return false)) {
+        .if_simple, .@"if", .@"switch", .switch_comma, .@"orelse" => {},
+        else => return false,
+    }
+    const type_node = variable.ast.type_node.unwrap() orelse return true;
+    return mem.eql(u8, tree.getNodeSource(type_node), "type");
+}
+
 /// For a function that returns `type`, the operand of the `return` that ends it.
 /// Earlier returns are special cases, such as the one in `std.array_list.Aligned`.
 fn typeFunctionResult(decl: *const Decl) ?Node.Index {
@@ -501,6 +554,7 @@ fn joinDocTokens(arena: Allocator, tree: *const Ast, start: Ast.TokenIndex, end:
 
 /// One word or two that say what a declaration is.
 pub fn kind(decl: *const Decl) []const u8 {
+    if (decl.condition != null) return "conditional const";
     const target = decl.target.?;
     const tree = &target.file.tree;
     var fn_buffer: [1]Node.Index = undefined;
@@ -567,6 +621,16 @@ pub fn writeDecl(out: *Writer, name: []const u8, decl: *const Decl) Writer.Error
         try out.writeByte('\n');
     }
     if (decl.doc.len != 0) try out.print("\n{s}\n", .{decl.doc});
+    if (decl.condition) |condition| {
+        try out.writeAll("\nThe value depends on a compile-time condition. If it is a type, its members are not listed here.\n");
+        if (condition != target) {
+            try out.writeAll("The condition is at ");
+            try writeLocation(out, condition);
+            try out.writeAll(": ");
+            try writeSignature(out, condition);
+            try out.writeByte('\n');
+        }
+    }
 
     const namespace = decl.namespace orelse {
         try out.writeByte('\n');
@@ -814,11 +878,74 @@ test "writeDecl" {
         \\
     );
     try expectDecl(index, "std.os",
-        \\std.os (const, std.zig:12)
+        \\std.os (conditional const, std.zig:12)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
         \\
         \\pub const os = if (true) Io else json
         \\
     );
+}
+
+/// A library with only the files that one test needs.
+const TestFiles = struct {
+    files: []const struct { []const u8, [:0]const u8 },
+
+    pub fn read(loader: TestFiles, _: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
+        for (loader.files) |file| if (mem.eql(u8, file[0], path)) return file[1];
+        return null;
+    }
+};
+
+test "a value that depends on a condition is marked, and so are its aliases" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const system = if (true) struct {
+        \\    pub const AF = u8;
+        \\} else void;
+        \\pub const AF = system.AF;
+        \\pub const deep = system.a.b;
+        \\pub const Again = AF;
+        \\pub const State = system orelse void;
+        \\const Mode = enum { fast };
+        \\pub const mode = Mode.fast;
+        \\pub const limit: usize = if (true) 1 else 2;
+        \\pub const a = b.x;
+        \\pub const b = a.y;
+    }} });
+    for ([_][]const u8{ "std.system", "std.AF", "std.deep", "std.Again", "std.State" }) |name| {
+        try std.testing.expectEqualStrings("conditional const", kind(index.find(name).?));
+    }
+    for ([_][]const u8{ "std.mode", "std.limit", "std.a" }) |name| {
+        try std.testing.expectEqualStrings("const", kind(index.find(name).?));
+    }
+    try expectDecl(index, "std.AF",
+        \\std.AF (conditional const, std.zig:4)
+        \\
+        \\The value depends on a compile-time condition. If it is a type, its members are not listed here.
+        \\The condition is at std.zig:1: pub const system = if (true) struct { pub const AF = u8; } else void
+        \\
+        \\pub const AF = system.AF
+        \\
+    );
+}
+
+test "lookup reports how far a name could be followed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestLoader{});
+
+    const reader = index.lookup("std.Io.Reader.nope.x").?;
+    try std.testing.expectEqual(index.find("std.Io.Reader").?, reader.decl.?);
+    try std.testing.expectEqualStrings("std.Io.Reader", reader.name);
+    try std.testing.expectEqualStrings("nope.x", reader.missing);
+    const root = index.lookup("std.hidden").?;
+    try std.testing.expectEqual(null, root.decl);
+    try std.testing.expectEqualStrings("std", root.name);
+    try std.testing.expectEqualStrings("", index.lookup("std.Io.Reader").?.missing);
+    try std.testing.expectEqual(null, index.lookup("stdio.Reader"));
 }
 
 test "search prefers names, then short and current ones" {
