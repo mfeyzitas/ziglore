@@ -1,7 +1,7 @@
 # Tests do not cover `tools/list`, the long-message path, the size caps, or `isError` on the wire
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: tests in `src/rpc.zig:216-294` and `src/tools.zig:196-258`; the untested code is `src/rpc.zig:53-61`, `src/rpc.zig:114-122`, `src/rpc.zig:134`, `src/tools.zig:130-132`, `src/tools.zig:146-150`, `src/tools.zig:156`, `src/docs.zig:91-106`
 
 ## Problem
@@ -94,3 +94,27 @@ Add tests in the present style (`expectOutput` and `expectCall`):
   `max_result_bytes`; expect the `[Cut:` line.
 - `tools/call` with `show` and an unknown name; expect `"isError":true`.
 - `limit` 1 and 50 accepted.
+
+## Resolution
+
+All 13 rows of the table are now caught. Each one was checked again with the mutation
+on a copy; the unchanged copy passes.
+
+| Change in the copy | Test that fails |
+|---|---|
+| `tools/list` without `ttlMs` and `cacheScope`, empty `tools`, `required` removed | "tools/list describes every tool" |
+| No "Message too long" response, or the server stops after it | "a message that is too long gets an error and does not end the server" |
+| `show` does not cut a declaration, or a section | "show cuts a large declaration and a large section, and says so" |
+| `isError` is always `false` | "a mistake in a tool call is a result with isError" |
+| `limit` 50 is rejected (also: 1 is rejected) | "the smallest and the largest limit are accepted" |
+| The indentation of nested subsections is always 0 | "show indents the subsections of subsections" |
+| The Homebrew entry of `langref_paths` is removed | "the language reference is found in both layouts, and is optional" (from server-04) |
+| The request arena is never reset, or no flush after a response | "each response is flushed, and the memory of a large request is released" (from server-05) |
+
+The flush after "Message too long" is a separate line and is covered too.
+
+The test "the end of a list restores the indentation of the outer one" covers the row
+"The list depth never goes down" of `docs-06-tests-miss-ranking-and-resolution.md`.
+
+The logs, exit codes and the pipe errors in `src/main.zig` still have no unit test. See
+`server-03-failure-messages-hide-cause.md` for the manual check.

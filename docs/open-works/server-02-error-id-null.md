@@ -1,7 +1,7 @@
 # Error responses without a request id carry `"id": null`, which the schema forbids
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/rpc.zig:54`, `src/rpc.zig:75`, `src/rpc.zig:77`, `src/rpc.zig:82` (callers that pass `.null`), `src/rpc.zig:167` (`writeError`)
 
 ## Problem
@@ -54,3 +54,9 @@ connects without a problem, so the effect today is small.
 Make the id of `writeError` optional (`?json.Value`) and leave the field out when it
 is null. `std.json.Stringify` has the option `emit_null_optional_fields = false` for
 this. Update the expected strings in the test at `src/rpc.zig:279`.
+
+## Resolution
+
+The id of `writeError` is optional, and `writeMessage` leaves out optional fields that
+are null. The test "malformed messages get an error and do not end the server" now
+expects responses without an `id` field.

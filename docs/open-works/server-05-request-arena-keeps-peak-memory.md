@@ -1,7 +1,7 @@
 # One unusual message raises the memory use of the server until it exits
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/rpc.zig:50` (`arena_state.reset(.retain_capacity)`)
 
 ## Problem
@@ -76,3 +76,37 @@ for _ in range(1000): send(small)
 print("after 1000 more small requests:", rss(), "MB")
 p.stdin.close(); p.wait()
 ```
+
+## Resolution
+
+The arena is reset with `.retain_with_limit` of 2 MiB.
+
+Reason for the value: the arena size was measured for 31 normal requests. The largest
+one was `search_std` for `e` with `limit` 50, with 1.13 MB. Most need less than 0.1 MB.
+So normal use still allocates nothing new after the first requests, and an unusual
+message leaves at most 2 MiB behind.
+
+Which messages cause the growth (size after 3 messages of 800 KB to 1 MB, ReleaseSafe;
+83 MB before the first one):
+
+| Content | Before | After |
+|---|---|---|
+| 1,000,000 `[`, never closed | 277 MB | 85 MB |
+| 400,000 nested arrays | 218 MB | 84 MB |
+| 400,000 numbers in one array | 170 MB | 85 MB |
+| 150,000 nested objects | 168 MB | 85 MB |
+| 300,000 empty objects in one array | 99 MB | 85 MB |
+| one string of 1 MB | 85 MB | 85 MB |
+
+`std.json` keeps each open array on a stack of values and gives each array its own
+buffer, and an arena does not free the old copies when a list grows. So the number of
+values and the nesting count, not the size of the text. That is why another message of
+the same size can show a much smaller effect.
+
+The peak while such a message is parsed is unchanged. It is limited by the message
+size of 1 MiB.
+
+The test "each response is flushed, and the memory of a large request is released"
+measures the bytes that the server holds at each flush. It also fails if the arena is
+never reset or if a response is not flushed, two rows of
+`server-07-untested-server-behavior.md`.

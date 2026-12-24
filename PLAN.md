@@ -40,6 +40,8 @@ on-disk index, support for several Zig versions at once.
 2. **Locate the docs with `zig env`**, run once at startup. No hard-coded Homebrew
    path, so the docs follow the active compiler. The language reference is looked
    up relative to `lib_dir`; Homebrew and the official tarball use different layouts.
+   If it is missing or has another format, the server starts without it and its tool
+   results say why.
 3. **Build the index in memory at startup.** An on-disk cache would need
    invalidation, and the measured parse time does not justify that.
 4. **Parse `std` with `std.zig.Ast`**, not with text search. It gives exact

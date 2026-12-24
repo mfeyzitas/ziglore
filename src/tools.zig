@@ -81,6 +81,7 @@ fn searchLangref(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap)
     const query = nonEmptyString(arguments, "query") orelse return missing("query");
     const limit = parseLimit(arguments) orelse return invalid_limit;
 
+    if (docs.langref_problem) |problem| return noLangref(arena, problem);
     const matches = try docs.langref.search(arena, query, limit);
     if (matches.len == 0) return .{
         .text = try std.fmt.allocPrint(arena, "No section of the Zig {s} language reference matches \"{s}\".", .{ docs.zig_version, query }),
@@ -135,6 +136,7 @@ fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result 
     const std_name = try std.mem.concat(arena, u8, &.{ "std.", name });
     const found = docs.std_index.lookup(std_name).?;
     if (found.decl != null) return showStd(arena, docs, found);
+    if (docs.langref_problem) |problem| return noLangref(arena, problem);
     return .{
         .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_std or search_langref to find the name.", .{given}),
         .is_error = true,
@@ -208,6 +210,14 @@ fn writeSection(out: *Writer, docs: *const Docs, section: *const langref.Section
         try out.splatByteAll(' ', (subsection.level - section.level - 1) * 2);
         try out.print("- {s}{s} ({s})\n", .{ langref_prefix, subsection.id, subsection.title });
     }
+}
+
+/// An error and not an empty result, which would say that Zig has no such feature.
+fn noLangref(arena: Allocator, problem: []const u8) !Result {
+    return .{
+        .text = try std.fmt.allocPrint(arena, "The language reference of this Zig installation is not available: {s}. search_std, and show for names that start with std., still work.", .{problem}),
+        .is_error = true,
+    };
 }
 
 const invalid_limit: Result = .{
@@ -426,4 +436,99 @@ test "bad arguments are tool errors, and an unknown tool is null" {
         try expectCall("search_langref", arguments, .{ .text = "limit must be an integer from 1 to 50", .is_error = true });
     }
     try expectCall("nope", "{}", null);
+}
+
+test "without a language reference only its tools report an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+    docs.langref = .{ .sections = &.{} };
+    docs.langref_problem = "no doc/langref.html near /z/lib";
+
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "search_langref", "{\"query\":\"defer\"}", true },
+        .{ "show", "{\"name\":\"langref:defer\"}", true },
+        .{ "show", "{\"name\":\"defer\"}", true },
+        .{ "show", "{\"name\":\"std.nope\"}", false },
+        .{ "show", "{\"name\":\"std.Io.Reader.read\"}", false },
+        .{ "search_std", "{\"query\":\"append\"}", false },
+    };
+    for (cases) |case| {
+        const arguments = try json.parseFromSliceLeaky(json.Value, arena, case[1], .{});
+        const result = (try call(arena, &docs, case[0], arguments.object)).?;
+        const names_the_cause = std.mem.find(u8, result.text, "not available: no doc/langref.html near /z/lib") != null;
+        try std.testing.expectEqual(case[2], names_the_cause);
+        if (names_the_cause) try std.testing.expect(result.is_error);
+    }
+}
+
+test "the smallest and the largest limit are accepted" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs: Docs = try .forTesting(arena);
+    for ([_][]const u8{ "search_langref", "search_std" }) |tool| {
+        for ([_]i64{ 1, max_limit }) |limit| {
+            var arguments: json.ObjectMap = .empty;
+            try arguments.put(arena, "query", .{ .string = "read" });
+            try arguments.put(arena, "limit", .{ .integer = limit });
+            try std.testing.expect(!(try call(arena, &docs, tool, arguments)).?.is_error);
+        }
+    }
+}
+
+test "show indents the subsections of subsections" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+    docs.langref = try .parse(arena,
+        \\<main><h2 id="a">A</h2><h3 id="b">B</h3><h4 id="c">C</h4><h3 id="d">D</h3></main>
+    );
+    var arguments: json.ObjectMap = .empty;
+    try arguments.put(arena, "name", .{ .string = "langref:a" });
+    const result = (try call(arena, &docs, "show", arguments)).?;
+    try std.testing.expect(std.mem.endsWith(u8, result.text,
+        \\
+        \\- langref:b (B)
+        \\  - langref:c (C)
+        \\- langref:d (D)
+        \\
+    ));
+}
+
+/// A standard library with one function that is larger than one result may be.
+const LargeLoader = struct {
+    source: [:0]const u8,
+
+    pub fn read(loader: LargeLoader, _: Allocator, _: []const u8) Allocator.Error!?[:0]const u8 {
+        return loader.source;
+    }
+};
+
+test "show cuts a large declaration and a large section, and says so" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+
+    const line = "    call(0123456789);\n";
+    var source: Writer.Allocating = .init(arena);
+    try source.writer.writeAll("pub fn large() void {\n");
+    try source.writer.splatBytesAll(line, 2 * max_result_bytes / line.len);
+    try source.writer.writeAll("}\n");
+    docs.std_index = try .build(arena, LargeLoader{ .source = try arena.dupeSentinel(u8, source.written(), 0) });
+    docs.langref = try .parse(arena, try std.mem.concat(arena, u8, &.{ "<main><h2 id=\"large\">Large</h2><pre>", source.written(), "</pre></main>" }));
+
+    for ([_][]const u8{ "std.large", "langref:large" }) |name| {
+        var arguments: json.ObjectMap = .empty;
+        try arguments.put(arena, "name", .{ .string = name });
+        const text = (try call(arena, &docs, "show", arguments)).?.text;
+        try std.testing.expect(text.len > max_result_bytes / 2);
+        // The rest is the heading and the message about the cut.
+        try std.testing.expect(text.len < max_result_bytes + 1000);
+        const start_of_last_line = std.mem.findScalarLast(u8, text, '\n').? + 1;
+        try std.testing.expectEqual(null, std.mem.find(u8, line, text[start_of_last_line..]));
+    }
 }

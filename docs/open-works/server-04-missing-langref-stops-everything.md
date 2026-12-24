@@ -1,7 +1,7 @@
 # A missing or unusual `langref.html` stops the whole server, including the std tools
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/docs.zig:18` (`try readLangref`), `src/docs.zig:23` (`try .parse`), `src/docs.zig:91-94` (`langref_paths`)
 
 ## Problem
@@ -55,3 +55,20 @@ If the language reference cannot be found or parsed, log a warning with the path
 that were tried and continue with zero sections. Then make `search_langref` and
 `show langref:...` return an `isError` text that says that the language reference
 was not found for this installation.
+
+## Resolution
+
+`Docs.load` logs a warning and continues with zero sections if `langref.html` is not
+found, cannot be read, or has another format. `Docs.langref_problem` keeps the reason.
+`search_langref`, and `show` for each name that does not start with `std.`, then return
+an `isError` text:
+
+```
+The language reference of this Zig installation is not available: no doc/langref.html near <lib_dir>. search_std, and show for names that start with std., still work.
+```
+
+A missing standard library still stops the server, because then `zig` itself does not work.
+
+The test "the language reference is found in both layouts, and is optional" uses a
+temporary directory, so it also covers the Homebrew path in `langref_paths`, which
+`server-07-untested-server-behavior.md` lists as hard to test.
