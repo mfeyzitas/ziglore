@@ -1,7 +1,7 @@
 # The tests still pass when ranking, naming or `@This()` is broken
 
 - Severity: medium
-- Status: partly fixed (search is done; see Resolution)
+- Status: fixed
 - Location: `src/std_index.zig:824-844` (search test), `src/std_index.zig:735-763` (names test), `src/tools.zig:205-217` (`search_std` test), `src/langref.zig:413-417` and `src/langref.zig:447-461` (list and search tests)
 
 ## Problem

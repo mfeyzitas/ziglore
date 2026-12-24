@@ -11,6 +11,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const build_options = @import("build_options");
 const Docs = @import("docs.zig").Docs;
+const langref = @import("langref.zig");
 const tools = @import("tools.zig");
 
 const protocol_version = "2026-07-28";
@@ -131,7 +132,7 @@ fn handle(arena: Allocator, docs: *const Docs, line: []const u8, out: *Writer) !
             return writeError(out, id, .invalid_params, "Missing tool name");
         const arguments = getObject(params, "arguments") orelse json.ObjectMap.empty;
         const result = try tools.call(arena, docs, name, arguments) orelse {
-            const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{name});
+            const text = try std.fmt.allocPrint(arena, "Unknown tool: {s}", .{langref.truncateUtf8(name, 100)});
             return writeError(out, id, .invalid_params, text);
         };
         return writeResult(out, id, .{
