@@ -36,6 +36,12 @@ const result_meta = .{
 /// server is upgraded, and asking a local process again costs almost nothing.
 const cache_ttl_ms = 0;
 
+/// How much memory the server keeps from one request for the next. The largest normal
+/// request is a search for a word that is in almost every name, such as "std". It needs
+/// about 1.1 MB, so with this limit normal use does not allocate again. A message with
+/// deep nesting can need 200 MB, which must not stay until the server exits.
+const max_retained_bytes = 2 * 1024 * 1024;
+
 /// Answers newline-delimited requests from `in` on `out` until `in` ends, which is
 /// how a client asks a stdio server to stop.
 ///
@@ -47,7 +53,7 @@ pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void
 
     while (true) {
         // Everything allocated for one request dies here, in one step.
-        _ = arena_state.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = max_retained_bytes });
 
         const line = in.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
@@ -293,4 +299,41 @@ test "notifications and empty input get no response" {
     try expectOutput(
         \\{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}
     , "");
+}
+
+/// A writer that records, each time it is flushed, how many bytes the server holds.
+const MemoryProbe = struct {
+    gpa: std.testing.FailingAllocator,
+    held: [4]usize = undefined,
+    flushes: usize = 0,
+    writer: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const probe: *MemoryProbe = @alignCast(@fieldParentPtr("writer", w));
+        probe.held[probe.flushes] = probe.gpa.allocated_bytes - probe.gpa.freed_bytes;
+        probe.flushes += 1;
+        w.end = 0;
+        return Writer.countSplat(data, splat);
+    }
+};
+
+test "each response is flushed, and the memory of a large request is released" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const docs: Docs = try .forTesting(arena.allocator());
+    // Deep nesting needs the most memory for its size, also if the parser then fails.
+    const large: [100_000]u8 = @splat('[');
+    var in: Reader = .fixed(large ++ "\n[]\n" ++ large ++ "\n[]\n");
+    var buffer: [256]u8 = undefined;
+    var probe: MemoryProbe = .{
+        .gpa = .init(std.testing.allocator, .{}),
+        .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = MemoryProbe.drain } },
+    };
+    try serve(probe.gpa.allocator(), &docs, &in, &probe.writer);
+
+    try std.testing.expectEqual(4, probe.flushes);
+    // Otherwise the messages are too small to show anything.
+    try std.testing.expect(probe.held[0] > 2 * max_retained_bytes);
+    try std.testing.expect(probe.held[1] <= max_retained_bytes + 1024);
+    try std.testing.expect(probe.held[3] <= max_retained_bytes + 1024);
 }
