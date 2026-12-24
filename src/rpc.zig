@@ -51,7 +51,7 @@ pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void
 
         const line = in.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => {
-                try writeError(out, .null, .invalid_request, "Message too long");
+                try writeError(out, null, .invalid_request, "Message too long");
                 try out.flush();
                 _ = in.discardDelimiterInclusive('\n') catch |discard_err| switch (discard_err) {
                     error.EndOfStream => return,
@@ -72,14 +72,14 @@ pub fn serve(gpa: Allocator, docs: *const Docs, in: *Reader, out: *Writer) !void
 fn handle(arena: Allocator, docs: *const Docs, line: []const u8, out: *Writer) !void {
     const message = json.parseFromSliceLeaky(json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => return writeError(out, .null, .parse_error, "Parse error"),
+        else => return writeError(out, null, .parse_error, "Parse error"),
     };
-    if (message != .object) return writeError(out, .null, .invalid_request, "Expected a JSON object");
+    if (message != .object) return writeError(out, null, .invalid_request, "Expected a JSON object");
     const request = message.object;
 
     // A message without an id is a notification, and those never get a response.
     const id = request.get("id") orelse return;
-    if (!isValidId(id)) return writeError(out, .null, .invalid_request, "The id must be a string or an integer");
+    if (!isValidId(id)) return writeError(out, null, .invalid_request, "The id must be a string or an integer");
 
     const jsonrpc = getString(request, "jsonrpc") orelse "";
     if (!std.mem.eql(u8, jsonrpc, "2.0")) return writeError(out, id, .invalid_request, "Expected jsonrpc 2.0");
@@ -164,7 +164,9 @@ fn writeResult(out: *Writer, id: json.Value, result: anytype) Writer.Error!void 
     try writeMessage(out, .{ .jsonrpc = "2.0", .id = id, .result = result });
 }
 
-fn writeError(out: *Writer, id: json.Value, code: ErrorCode, message: []const u8) Writer.Error!void {
+/// `id` is null if it could not be read. MCP then wants the field to be absent, unlike
+/// plain JSON-RPC, which sends a null id.
+fn writeError(out: *Writer, id: ?json.Value, code: ErrorCode, message: []const u8) Writer.Error!void {
     try writeMessage(out, .{
         .jsonrpc = "2.0",
         .id = id,
@@ -187,7 +189,7 @@ fn writeUnsupportedVersion(out: *Writer, id: json.Value, requested: []const u8) 
 
 /// Minified JSON contains no raw newline, so the newline is a safe terminator.
 fn writeMessage(out: *Writer, message: anytype) Writer.Error!void {
-    try json.Stringify.value(message, .{}, out);
+    try json.Stringify.value(message, .{ .emit_null_optional_fields = false }, out);
     try out.writeByte('\n');
 }
 
@@ -276,10 +278,10 @@ test "malformed messages get an error and do not end the server" {
         \\{"jsonrpc":"2.0","id":99999999999999999999}
         \\
     ,
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Expected a JSON object"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The id must be a string or an integer"}}
-        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"The id must be a string or an integer"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Expected a JSON object"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"The id must be a string or an integer"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"The id must be a string or an integer"}}
         \\{"jsonrpc":"2.0","id":3,"error":{"code":-32600,"message":"Expected jsonrpc 2.0"}}
         \\{"jsonrpc":"2.0","id":99999999999999999999,"error":{"code":-32600,"message":"Missing method"}}
         \\
