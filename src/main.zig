@@ -13,8 +13,11 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const docs: Docs = try .load(arena, init.io);
     // stdout is reserved for protocol messages, so logs go to stderr.
-    std.log.info("ziglore {s}: Zig {s}, {d} language reference sections", .{
-        build_options.version, docs.zig_version, docs.langref.sections.len,
+    std.log.info("ziglore {s}: Zig {s}, {d} language reference sections, {d} std declarations", .{
+        build_options.version,
+        docs.zig_version,
+        docs.langref.sections.len,
+        docs.std_index.entries.len,
     });
 
     const in_buffer = try arena.alloc(u8, max_message_bytes);
@@ -34,5 +37,6 @@ test {
     _ = @import("docs.zig");
     _ = @import("langref.zig");
     _ = @import("rpc.zig");
+    _ = @import("std_index.zig");
     _ = @import("tools.zig");
 }

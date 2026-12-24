@@ -11,7 +11,6 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const build_options = @import("build_options");
 const Docs = @import("docs.zig").Docs;
-const langref = @import("langref.zig");
 const tools = @import("tools.zig");
 
 const protocol_version = "2026-07-28";
@@ -206,7 +205,7 @@ const test_server_info =
 fn expectOutput(input: []const u8, expected: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const docs: Docs = .{ .zig_version = "0.0.0", .langref = try .parse(arena.allocator(), langref.test_html) };
+    const docs: Docs = try .forTesting(arena.allocator());
     var in: Reader = .fixed(input);
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();

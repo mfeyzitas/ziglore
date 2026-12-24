@@ -1,6 +1,6 @@
 # ziglore: plan for version 0.1
 
-Status: approved. Steps 1 to 3 are done.
+Status: approved. Steps 1 to 4 are done.
 
 An MCP server, written in Zig, that serves the documentation of the Zig version
 installed on this machine. It reads local files only and has no dependencies.

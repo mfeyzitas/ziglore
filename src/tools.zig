@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Docs = @import("docs.zig").Docs;
 const langref = @import("langref.zig");
+const std_index = @import("std_index.zig");
 
 const default_limit = 10;
 const max_limit = 50;
@@ -32,12 +33,25 @@ pub const definitions = .{
         .annotations = .{ .readOnlyHint = true },
     },
     .{
-        .name = "show",
-        .description = "Show one section of the Zig language reference in full, by the name that search_langref returned.",
+        .name = "search_std",
+        .description = "Search the public declarations in the standard library of the installed Zig version, by words in the name or doc comment. Use it to check that an API exists and how to call it, because Zig changes its API between versions.",
         .inputSchema = .{
             .type = "object",
             .properties = .{
-                .name = .{ .type = "string", .description = "For example: langref:errdefer" },
+                .query = .{ .type = "string", .description = "Words or part of a name, for example: ArrayList append" },
+                .limit = .{ .type = "integer", .minimum = 1, .maximum = max_limit, .default = default_limit },
+            },
+            .required = .{"query"},
+        },
+        .annotations = .{ .readOnlyHint = true },
+    },
+    .{
+        .name = "show",
+        .description = "Show one item in full, by the name that search_std or search_langref returned. For a function: its documentation and source. For a type or file: its documentation, fields and public members.",
+        .inputSchema = .{
+            .type = "object",
+            .properties = .{
+                .name = .{ .type = "string", .description = "For example: std.ArrayList.append or langref:errdefer" },
             },
             .required = .{"name"},
         },
@@ -52,22 +66,20 @@ pub const Result = struct {
     is_error: bool = false,
 };
 
-const Name = enum { search_langref, show };
+const Name = enum { search_langref, search_std, show };
 
 /// Runs a tool. Returns null if there is no tool with that name.
 pub fn call(arena: Allocator, docs: *const Docs, name: []const u8, arguments: json.ObjectMap) error{OutOfMemory}!?Result {
     return switch (std.meta.stringToEnum(Name, name) orelse return null) {
         .search_langref => try searchLangref(arena, docs, arguments),
+        .search_std => try searchStd(arena, docs, arguments),
         .show => try show(arena, docs, arguments),
     };
 }
 
 fn searchLangref(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
     const query = nonEmptyString(arguments, "query") orelse return missing("query");
-    const limit = parseLimit(arguments) orelse return .{
-        .text = std.fmt.comptimePrint("limit must be an integer from 1 to {d}", .{max_limit}),
-        .is_error = true,
-    };
+    const limit = parseLimit(arguments) orelse return invalid_limit;
 
     const matches = try docs.langref.search(arena, query, limit);
     if (matches.len == 0) return .{
@@ -83,15 +95,48 @@ fn searchLangref(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap)
     return .{ .text = out.written() };
 }
 
-fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
-    const name = nonEmptyString(arguments, "name") orelse return missing("name");
-    const id = std.mem.cutPrefix(u8, name, langref_prefix) orelse name;
-    const section = docs.langref.find(id) orelse return .{
-        .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_langref to find the name.", .{name}),
-        .is_error = true,
+fn searchStd(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
+    const query = nonEmptyString(arguments, "query") orelse return missing("query");
+    const limit = parseLimit(arguments) orelse return invalid_limit;
+
+    const matches = try docs.std_index.search(arena, query, limit);
+    if (matches.len == 0) return .{
+        .text = try std.fmt.allocPrint(arena, "No public declaration in the Zig {s} standard library matches \"{s}\".", .{ docs.zig_version, query }),
     };
 
     var out: Writer.Allocating = .init(arena);
+    for (matches) |match| writeMatch(&out.writer, match) catch return error.OutOfMemory;
+    return .{ .text = out.written() };
+}
+
+fn writeMatch(out: *Writer, match: std_index.Match) Writer.Error!void {
+    const decl = match.entry.decl;
+    try out.print("{s} ({s}, ", .{ match.entry.name, std_index.kind(decl) });
+    try std_index.writeLocation(out, decl.target.?);
+    try out.writeAll(")\n    ");
+    try std_index.writeSignature(out, decl);
+    try out.writeByte('\n');
+    const summary = std_index.firstLine(decl.doc);
+    if (summary.len != 0) try out.print("    {s}\n", .{summary});
+}
+
+fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
+    const name = nonEmptyString(arguments, "name") orelse return missing("name");
+    var out: Writer.Allocating = .init(arena);
+
+    if (docs.std_index.find(name)) |decl| {
+        std_index.writeDecl(&out.writer, name, decl) catch return error.OutOfMemory;
+        const full = out.written();
+        const text = langref.truncateUtf8(full, max_result_bytes);
+        if (text.len == full.len) return .{ .text = full };
+        return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n[Cut: the first {d} of {d} bytes are shown. Use show with the full name of one member.]", .{ text, text.len, full.len }) };
+    }
+
+    const id = std.mem.cutPrefix(u8, name, langref_prefix) orelse name;
+    const section = docs.langref.find(id) orelse return .{
+        .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_std or search_langref to find the name.", .{name}),
+        .is_error = true,
+    };
     writeSection(&out.writer, docs, section) catch return error.OutOfMemory;
     return .{ .text = out.written() };
 }
@@ -112,6 +157,11 @@ fn writeSection(out: *Writer, docs: *const Docs, section: *const langref.Section
         try out.print("- {s}{s} ({s})\n", .{ langref_prefix, subsection.id, subsection.title });
     }
 }
+
+const invalid_limit: Result = .{
+    .text = std.fmt.comptimePrint("limit must be an integer from 1 to {d}", .{max_limit}),
+    .is_error = true,
+};
 
 fn missing(comptime argument: []const u8) Result {
     return .{ .text = "Missing argument: " ++ argument ++ " (a string that is not empty)", .is_error = true };
@@ -135,7 +185,7 @@ fn expectCall(name: []const u8, arguments: []const u8, expected: ?Result) !void 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const docs: Docs = .{ .zig_version = "0.0.0", .langref = try .parse(arena, langref.test_html) };
+    const docs: Docs = try .forTesting(arena);
     const parsed = try json.parseFromSliceLeaky(json.Value, arena, arguments, .{});
     const actual = try call(arena, &docs, name, parsed.object);
     if (expected == null) return std.testing.expectEqual(null, actual);
@@ -150,6 +200,26 @@ test "search_langref" {
     try expectCall("search_langref",
         \\{"query":"zebra"}
     , .{ .text = "No section of the Zig 0.0.0 language reference matches \"zebra\"." });
+}
+
+test "search_std" {
+    try expectCall("search_std",
+        \\{"query":"dynamic value","limit":1}
+    , .{ .text =
+        \\std.json.Value (union, json/dynamic.zig:1)
+        \\    pub const Value = @import("json/dynamic.zig").Value
+        \\    Any JSON value.
+        \\
+    });
+    try expectCall("search_std",
+        \\{"query":"zebra"}
+    , .{ .text = "No public declaration in the Zig 0.0.0 standard library matches \"zebra\"." });
+}
+
+test "show finds declarations" {
+    try expectCall("show",
+        \\{"name":"std.Io.Reader.read"}
+    , .{ .text = "std.Io.Reader.read (function, Io/Reader.zig:5)\n\npub fn read() void {}\n" });
 }
 
 test "show" {
@@ -171,7 +241,7 @@ test "show" {
     , .{ .text = memory });
     try expectCall("show",
         \\{"name":"zebra"}
-    , .{ .text = "Nothing is named \"zebra\". Use search_langref to find the name.", .is_error = true });
+    , .{ .text = "Nothing is named \"zebra\". Use search_std or search_langref to find the name.", .is_error = true });
 }
 
 test "bad arguments are tool errors, and an unknown tool is null" {

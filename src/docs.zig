@@ -4,23 +4,58 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Langref = @import("langref.zig").Langref;
+const StdIndex = @import("std_index.zig").StdIndex;
 
 pub const Docs = struct {
     zig_version: []const u8,
     langref: Langref,
+    std_index: StdIndex,
 
     /// Asks the `zig` in PATH where its files are, so the documentation always
     /// belongs to the active compiler. Everything is allocated in `arena`.
     pub fn load(arena: Allocator, io: Io) !Docs {
         const env = try zigEnv(arena, io);
         const html = try readLangref(arena, io, env.lib_dir);
-        return .{ .zig_version = env.version, .langref = try .parse(arena, html) };
+        var std_dir = try Io.Dir.cwd().openDir(io, env.std_dir, .{});
+        defer std_dir.close(io);
+        return .{
+            .zig_version = env.version,
+            .langref = try .parse(arena, html),
+            .std_index = try .build(arena, DirLoader{ .io = io, .dir = std_dir }),
+        };
+    }
+
+    /// Small documents for the tests of the code that uses this struct.
+    pub fn forTesting(arena: Allocator) !Docs {
+        return .{
+            .zig_version = "0.0.0",
+            .langref = try .parse(arena, @import("langref.zig").test_html),
+            .std_index = try .build(arena, @import("std_index.zig").TestLoader{}),
+        };
+    }
+};
+
+/// Reads source files for the index. One unreadable file must not prevent the use of
+/// all the others, so it is only reported.
+const DirLoader = struct {
+    io: Io,
+    dir: Io.Dir,
+
+    pub fn read(loader: DirLoader, arena: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
+        return loader.dir.readFileAllocOptions(loader.io, path, arena, .unlimited, .of(u8), 0) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => {
+                std.log.warn("cannot read {s}: {t}", .{ path, err });
+                return null;
+            },
+        };
     }
 };
 
 /// The fields of `zig env` that are used here.
 const ZigEnv = struct {
     lib_dir: []const u8,
+    std_dir: []const u8,
     version: []const u8,
 };
 
@@ -77,10 +112,12 @@ test "zig env output" {
         \\.{
         \\    .zig_exe = "/z/zig",
         \\    .lib_dir = "/z/lib",
+        \\    .std_dir = "/z/lib/std",
         \\    .version = "0.17.1",
         \\    .env = .{ .ZIG_LIB_DIR = null, .HOME = "/h" },
         \\}
     );
     try std.testing.expectEqualStrings("/z/lib", env.lib_dir);
+    try std.testing.expectEqualStrings("/z/lib/std", env.std_dir);
     try std.testing.expectEqualStrings("0.17.1", env.version);
 }
