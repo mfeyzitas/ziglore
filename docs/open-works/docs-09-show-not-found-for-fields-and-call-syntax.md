@@ -1,7 +1,7 @@
 # `show` says "Nothing is named" for fields and for `Type(args)`
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:81-93` (`find`), `src/tools.zig:136-139` (the message)
 
 ## Problem
@@ -49,3 +49,12 @@ in this version", and that is false. The next step that the message proposes,
   declaration `items`. Use show std.ArrayList to see its fields and members."
 - Before the lookup, remove each `(...)` group from the name, so
   `std.ArrayList(u8).append` becomes `std.ArrayList.append`.
+
+## Resolution
+
+- `show` of a field or an enum tag prints the field with its doc comment and location.
+- Each `(...)` group is removed from the name before the lookup, for `std` and for the
+  language reference.
+- `error` also finds a member or field with the name `@"error"`.
+- Any other name gets "std.Io has no public declaration or field "nope"", with the last
+  part of the name that exists (added with docs-01).

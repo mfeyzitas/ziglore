@@ -104,7 +104,8 @@ pub const StdIndex = struct {
         var found: Lookup = .{ .decl = null, .name = "std", .missing = segments.rest() };
         while (segments.next()) |segment| {
             const namespace = if (found.decl) |decl| decl.namespace orelse break else index.root;
-            const decl = namespace.members.get(segment) orelse break;
+            const decl = namespace.members.get(segment) orelse
+                getQuoted(namespace, segment) orelse break;
             if (!decl.is_pub) break;
             const end = segments.index orelse name.len + 1;
             found = .{ .decl = decl, .name = name[0 .. end - 1], .missing = segments.rest() };
@@ -136,6 +137,14 @@ pub const StdIndex = struct {
         return matches.items[0..@min(limit, matches.items.len)];
     }
 };
+
+/// The member `@"error"` for the name `error`, which users write without the quotes.
+fn getQuoted(namespace: *const Namespace, name: []const u8) ?*Decl {
+    // Long enough for every quoted name in the library.
+    var buffer: [128]u8 = undefined;
+    const quoted = std.fmt.bufPrint(&buffer, "@\"{s}\"", .{name}) catch return null;
+    return namespace.members.get(quoted);
+}
 
 /// Returns how many words of `query` match, and how well.
 fn scoreEntry(entry: *const Entry, query: []const u8) struct { usize, i64 } {
@@ -568,9 +577,12 @@ pub fn kind(decl: *const Decl) []const u8 {
 
 /// Writes `file:line` relative to the `std` directory.
 pub fn writeLocation(out: *Writer, decl: *const Decl) Writer.Error!void {
-    const tree = &decl.file.tree;
-    const start = tree.tokenStart(tree.firstToken(decl.node));
-    try out.print("{s}:{d}", .{ decl.file.path, mem.countScalar(u8, tree.source[0..start], '\n') + 1 });
+    try writeNodeLocation(out, decl.file, decl.node);
+}
+
+fn writeNodeLocation(out: *Writer, file: *const File, node: Node.Index) Writer.Error!void {
+    const start = file.tree.tokenStart(file.tree.firstToken(node));
+    try out.print("{s}:{d}", .{ file.path, mem.countScalar(u8, file.tree.source[0..start], '\n') + 1 });
 }
 
 /// Writes a declaration on one line, without the body of a function or container.
@@ -661,13 +673,7 @@ fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
         if (tree.fullContainerField(member) == null) continue;
         if (!has_fields) try out.writeAll("\nFields:\n");
         has_fields = true;
-        var token = tree.firstToken(member);
-        while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
-        while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
-            try out.print("    {s}\n", .{mem.trimEnd(u8, tree.tokenSlice(token), "\r")});
-        }
-        try out.writeAll("    ");
-        try writeSource(out, tree, member);
+        try writeFieldSource(out, tree, member, "    ");
         try out.writeAll(",\n");
     }
 
@@ -682,6 +688,52 @@ fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
         if (summary.len != 0) try out.print("  // {s}", .{summary});
         try out.writeByte('\n');
     }
+}
+
+/// Writes the doc comment and the source of a field.
+fn writeFieldSource(out: *Writer, tree: *const Ast, field: Node.Index, indent: []const u8) Writer.Error!void {
+    var token = tree.firstToken(field);
+    while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
+    while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
+        try out.print("{s}{s}\n", .{ indent, mem.trimEnd(u8, tree.tokenSlice(token), "\r") });
+    }
+    try out.writeAll(indent);
+    try writeSource(out, tree, field);
+}
+
+/// If the part of a name that was not found is a field, writes that field. Fields are
+/// not declarations, so the index has no entries for them.
+pub fn writeField(out: *Writer, found: Lookup) Writer.Error!bool {
+    const decl = found.decl orelse return false;
+    const namespace = decl.namespace orelse return false;
+    const name, const rest = mem.cutScalar(u8, found.missing, '.') orelse .{ found.missing, "" };
+    const field = findField(namespace, name) orelse return false;
+    try out.print("{s}.{s} (field, ", .{ found.name, name });
+    try writeNodeLocation(out, namespace.file, field);
+    try out.writeAll(")\n\n");
+    try writeFieldSource(out, &namespace.file.tree, field, "");
+    try out.writeByte('\n');
+    if (rest.len != 0) try out.print("\n\"{s}\" was not looked up, because it depends on the type of the field.\n", .{rest});
+    return true;
+}
+
+fn findField(namespace: *const Namespace, name: []const u8) ?Node.Index {
+    const tree = &namespace.file.tree;
+    var buffer: [2]Node.Index = undefined;
+    for (containerMembers(tree, &buffer, namespace.node)) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        // The parser cannot tell the enum tag `u8` from a tuple field of type `u8`.
+        if (field.ast.tuple_like and
+            (namespace.node == .root or tree.tokenTag(tree.nodeMainToken(namespace.node)) == .keyword_struct)) continue;
+        if (mem.eql(u8, unquoted(tree.tokenSlice(field.ast.main_token)), unquoted(name))) return member;
+    }
+    return null;
+}
+
+/// `enum` for `@"enum"`.
+fn unquoted(name: []const u8) []const u8 {
+    const inner = mem.cutPrefix(u8, name, "@\"") orelse return name;
+    return mem.trimEnd(u8, inner, "\"");
 }
 
 /// Writes the source of a node, moved left so that its first line has no indentation.
@@ -946,6 +998,26 @@ test "lookup reports how far a name could be followed" {
     try std.testing.expectEqualStrings("std", root.name);
     try std.testing.expectEqualStrings("", index.lookup("std.Io.Reader").?.missing);
     try std.testing.expectEqual(null, index.lookup("stdio.Reader"));
+}
+
+test "names of fields and members need no quotes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const Type = union(enum) {
+        \\    @"enum": u8,
+        \\    pub const @"error" = 1;
+        \\};
+        \\pub const Pair = struct { u8, Type };
+    }} });
+    try std.testing.expect(index.find("std.Type.@\"error\"") != null);
+    try std.testing.expectEqual(index.find("std.Type.@\"error\""), index.find("std.Type.error"));
+    const namespace = index.find("std.Type").?.namespace.?;
+    try std.testing.expect(findField(namespace, "enum") != null);
+    try std.testing.expectEqual(findField(namespace, "enum"), findField(namespace, "@\"enum\""));
+    // The fields of a tuple have no names, only types.
+    try std.testing.expectEqual(null, findField(index.find("std.Pair").?.namespace.?, "u8"));
 }
 
 test "search prefers names, then short and current ones" {

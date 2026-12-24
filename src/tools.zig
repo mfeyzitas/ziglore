@@ -121,13 +121,14 @@ fn writeMatch(out: *Writer, match: std_index.Match) Writer.Error!void {
 }
 
 fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result {
-    const name = nonEmptyString(arguments, "name") orelse return missing("name");
+    const name = try withoutArguments(arena, nonEmptyString(arguments, "name") orelse return missing("name"));
     var out: Writer.Allocating = .init(arena);
 
     if (docs.std_index.lookup(name)) |found| if (found.decl) |decl| {
         if (found.missing.len != 0) {
+            if (std_index.writeField(&out.writer, found) catch return error.OutOfMemory) return .{ .text = out.written() };
             if (decl.namespace != null) return .{
-                .text = try std.fmt.allocPrint(arena, "{s} has no public declaration \"{s}\". Use show with {s} to see what it has, or search_std to find the name.", .{
+                .text = try std.fmt.allocPrint(arena, "{s} has no public declaration or field \"{s}\". Use show with {s} to see what it has, or search_std to find the name.", .{
                     found.name, std.mem.sliceTo(found.missing, '.'), found.name,
                 }),
                 .is_error = true,
@@ -150,6 +151,19 @@ fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result 
     };
     writeSection(&out.writer, docs, section) catch return error.OutOfMemory;
     return .{ .text = out.written() };
+}
+
+/// Removes each `(...)`, so that `std.ArrayList(u8).append(gpa, 1)` gives the name of
+/// the function that this code calls.
+fn withoutArguments(arena: Allocator, name: []const u8) ![]const u8 {
+    var result: std.ArrayList(u8) = .empty;
+    var depth: usize = 0;
+    for (name) |byte| switch (byte) {
+        '(' => depth += 1,
+        ')' => depth -|= 1,
+        else => if (depth == 0) try result.append(arena, byte),
+    };
+    return result.items;
 }
 
 fn writeSection(out: *Writer, docs: *const Docs, section: *const langref.Section) Writer.Error!void {
@@ -270,10 +284,28 @@ test "show never denies a name that it only could not follow" {
     });
     try expectCall("show",
         \\{"name":"std.Io.nope"}
-    , .{ .text = "std.Io has no public declaration \"nope\". Use show with std.Io to see what it has, or search_std to find the name.", .is_error = true });
+    , .{ .text = "std.Io has no public declaration or field \"nope\". Use show with std.Io to see what it has, or search_std to find the name.", .is_error = true });
     try expectCall("show",
         \\{"name":"std.nope.x"}
     , .{ .text = "Nothing is named \"std.nope.x\". Use search_std or search_langref to find the name.", .is_error = true });
+}
+
+test "show finds fields and names with arguments" {
+    try expectCall("show",
+        \\{"name":"std.ArrayList(std.ArrayList(u8)).items"}
+    , .{ .text = "std.ArrayList.items (field, array_list.zig:14)\n\n/// The contents.\nitems: []T\n" });
+    try expectCall("show",
+        \\{"name":"std.json.Value.null"}
+    , .{ .text = "std.json.Value.null (field, json/dynamic.zig:3)\n\nnull\n" });
+    try expectCall("show",
+        \\{"name":"std.ArrayList.items.len"}
+    , .{ .text = "std.ArrayList.items (field, array_list.zig:14)\n\n/// The contents.\nitems: []T\n\n\"len\" was not looked up, because it depends on the type of the field.\n" });
+    try expectCall("show",
+        \\{"name":"std.Io.Reader.read()"}
+    , .{ .text = "std.Io.Reader.read (function, Io/Reader.zig:5)\n\npub fn read() void {}\n" });
+    try expectCall("show",
+        \\{"name":"@addWithOverflow(a, b)"}
+    , .{ .text = "@addWithOverflow (Zig 0.0.0 language reference)\n\nPerforms `a + b`." });
 }
 
 test "bad arguments are tool errors, and an unknown tool is null" {
