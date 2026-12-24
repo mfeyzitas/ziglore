@@ -15,12 +15,16 @@ pub fn queryWords(arena: Allocator, query: []const u8) Allocator.Error![]const [
         if (word.len != 0) try words.append(arena, word);
         start = end + 1;
     }
-    mem.sort([]const u8, words.items, {}, struct {
+    sortLongestFirst(words.items);
+    return words.items;
+}
+
+pub fn sortLongestFirst(words: [][]const u8) void {
+    mem.sort([]const u8, words, {}, struct {
         fn longer(_: void, a: []const u8, b: []const u8) bool {
             return a.len > b.len;
         }
     }.longer);
-    return words.items;
 }
 
 /// The weight of a word that `matching` of `total` items contain. It is close to zero

@@ -1,7 +1,7 @@
 # `search_langref`: words do not match inside the names of builtin functions
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/langref.zig:144-151` (`findTerm`), `src/langref.zig:99-101` (title weight)
 
 ## Problem
@@ -58,3 +58,22 @@ In `findTerm`, also accept a match that starts at an upper-case letter that foll
 a lower-case letter (`intFromFloat` has the word starts `int`, `From`, `Float`).
 This is a general rule for camelCase and needs no list of names. Add a test with a
 heading such as `@intFromFloat` and the query `float`. This was not tested.
+
+## Resolution
+
+Words start at capitals and after underscores now, in titles and in the text. The
+title is scored with the rules for names in `src/match.zig`, which `search_std` uses
+too: `@compileError` is a better answer for "compile error" than a longer title that
+has the same words. Punctuation around a word is ignored ("int?"), and terms such as
+`.?` still work.
+
+| Query | Position before | Position after |
+|---|---|---|
+| `float to int` | 19 | 3 |
+| `pointer to int` | 23 | 24 |
+| `compile error` | 13 | 1 |
+
+`pointer to int` needs the knowledge that `Ptr` means "pointer", which no general rule
+gives. Of 46 queries with an expected answer, 41 have it in the first 3 results (32
+before) and 44 in the first 10 (38 before). `comptime`, `what does orelse do` and
+`anytype` each moved down one position.

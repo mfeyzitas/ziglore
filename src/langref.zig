@@ -8,6 +8,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const match = @import("match.zig");
 
 pub const Section = struct {
     /// The HTML anchor, for example `Doc-Comments`.
@@ -21,7 +22,7 @@ pub const Section = struct {
 
 pub const Match = struct {
     section: *const Section,
-    score: f64,
+    score: f32,
     excerpt: []const u8,
 };
 
@@ -81,48 +82,56 @@ pub const Langref = struct {
     ///
     /// Ranking is TF-IDF: a term counts more if it is frequent in the section and rare
     /// in the whole document. Words like "the" are in most sections, so they get a
-    /// weight near zero and need no stop list.
+    /// weight near zero and need no stop list. A title counts like a name in the
+    /// standard library, because `@intFromFloat` is one too.
     pub fn search(langref: Langref, arena: Allocator, query: []const u8, limit: usize) ![]const Match {
-        const sections = langref.sections;
-        const scores = try arena.alloc(f64, sections.len);
-        @memset(scores, 0);
-        // For each section, where its rarest matching term is, to pick the excerpt.
-        const best = try arena.alloc(struct { weight: f64, pos: usize }, sections.len);
-        @memset(best, .{ .weight = 0, .pos = 0 });
-        const frequency = try arena.alloc(f64, sections.len);
+        const Score = struct {
+            title: f32 = 0,
+            text: f32 = 0,
+            /// The part of the title that the terms so far cover.
+            covered: u64 = 0,
+            /// Where the rarest matching term is, to pick the excerpt.
+            excerpt_weight: f32 = 0,
+            excerpt_pos: usize = 0,
 
-        var terms = mem.tokenizeAny(u8, query, &std.ascii.whitespace);
-        while (terms.next()) |term| {
-            var sections_with_term: f64 = 0;
-            for (sections, frequency) |section, *f| {
-                const in_text: f64 = @floatFromInt(@min(countTerm(section.text, term), max_counted));
-                const in_title: f64 = if (findTerm(section.title, 0, term) != null) title_weight else 0;
-                const whole_title: f64 = if (std.ascii.eqlIgnoreCase(section.title, term) or
-                    std.ascii.eqlIgnoreCase(section.id, term)) title_weight else 0;
-                f.* = in_text + in_title + whole_title;
-                if (f.* > 0) sections_with_term += 1;
+            /// The current term.
+            fit: match.Fit,
+            count: usize,
+        };
+        const sections = langref.sections;
+        const scores = try arena.alloc(Score, sections.len);
+        @memset(scores, .{ .fit = .{}, .count = 0 });
+
+        for (try queryTerms(arena, query)) |term| {
+            var sections_with_term: usize = 0;
+            for (sections, scores) |section, *score| {
+                score.fit = match.fitName(section.title, term);
+                if (score.fit.kind == .inside or !score.fit.addsTo(score.covered)) score.fit = .{};
+                score.covered |= score.fit.bytes;
+                score.count = @min(countTerm(section.text, term), max_counted);
+                if (score.fit.kind != .none or score.count > 0) sections_with_term += 1;
             }
             if (sections_with_term == 0) continue;
 
-            const total: f64 = @floatFromInt(sections.len);
-            // The +1 keeps a term that is in every section slightly above zero.
-            const weight = @log(1 + total / sections_with_term) - @log(2.0) + 0.01;
-            for (sections, frequency, scores, best) |section, f, *score, *b| {
-                if (f == 0) continue;
-                score.* += f * weight;
-                if (weight > b.weight) {
-                    if (findTerm(section.text, 0, term)) |pos| b.* = .{ .weight = weight, .pos = pos };
+            const weight = match.rarity(sections.len, sections_with_term);
+            for (sections, scores) |section, *score| {
+                score.title += weight * score.fit.quality;
+                score.text += weight * @as(f32, @floatFromInt(score.count));
+                if (score.count > 0 and weight > score.excerpt_weight) {
+                    score.excerpt_weight = weight;
+                    score.excerpt_pos = match.findWord(section.text, 0, term).?;
                 }
             }
         }
 
         var matches: std.ArrayList(Match) = .empty;
-        for (sections, scores, best) |*section, score, b| {
-            if (score == 0) continue;
+        for (sections, scores) |*section, score| {
+            const total = score.text + score.title * title_weight * match.coverageWeight(section.title, score.covered);
+            if (total == 0) continue;
             try matches.append(arena, .{
                 .section = section,
-                .score = score,
-                .excerpt = lineAt(section.text, b.pos),
+                .score = total,
+                .excerpt = lineAt(section.text, score.excerpt_pos),
             });
         }
         // Stable, so equal scores stay in document order.
@@ -137,28 +146,26 @@ pub const Langref = struct {
 
 /// Without this limit, a long section wins only because it is long.
 const max_counted = 5;
-const title_weight = 10;
+const title_weight = 20;
 
-/// Finds `term` at the start of a word, ignoring case. "defer" does not match
-/// "errdefer", but "pointer" matches "pointers".
-fn findTerm(text: []const u8, start: usize, term: []const u8) ?usize {
-    var pos = start;
-    while (std.ascii.findIgnoreCasePos(text, pos, term)) |found| {
-        if (found == 0 or !isWordByte(text[found - 1]) or !isWordByte(term[0])) return found;
-        pos = found + 1;
+/// Splits at whitespace, because `.?` and `+%` are terms too, and removes the
+/// punctuation around words. The longest comes first, which `match.Fit.addsTo` needs.
+fn queryTerms(arena: Allocator, query: []const u8) Allocator.Error![]const []const u8 {
+    var terms: std.ArrayList([]const u8) = .empty;
+    var words = mem.tokenizeAny(u8, query, &std.ascii.whitespace);
+    while (words.next()) |word| {
+        const trimmed = mem.trim(u8, word, ".,:;!?()[]{}\"'`");
+        try terms.append(arena, if (trimmed.len == 0) word else trimmed);
     }
-    return null;
+    match.sortLongestFirst(terms.items);
+    return terms.items;
 }
 
 fn countTerm(text: []const u8, term: []const u8) usize {
     var count: usize = 0;
     var pos: usize = 0;
-    while (findTerm(text, pos, term)) |found| : (pos = found + term.len) count += 1;
+    while (match.findWord(text, pos, term)) |found| : (pos = found + term.len) count += 1;
     return count;
-}
-
-fn isWordByte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
 /// The line of `text` that contains `pos`, shortened to a readable length.
@@ -458,6 +465,26 @@ test "search ranks titles first and matches at word starts" {
     try std.testing.expectEqualStrings("Runs an expression at scope exit.", scope[0].excerpt);
     try std.testing.expectEqual(1, (try langref.search(arena.allocator(), "scope", 1)).len);
     try std.testing.expectEqual(0, (try langref.search(arena.allocator(), "zebra", 10)).len);
+}
+
+test "search finds the words in the name of a builtin" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const langref: Langref = try .parse(arena.allocator(),
+        \\<main><h2 id="Time">Compile Time</h2>An error here is an error when you compile.
+        \\<h2 id="Cast">Out of Bounds Float Cast</h2>A float to int cast.
+        \\<h2 id="compileError">@compileError</h2>Stops.
+        \\<h2 id="intFromFloat">@intFromFloat</h2>Converts.</main>
+    );
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "compile error", "compileError" },
+        .{ "How do I convert a float to an int?", "intFromFloat" },
+        .{ "@intFromFloat", "intFromFloat" },
+    };
+    for (cases) |case| {
+        const matches = try langref.search(arena.allocator(), case[0], 1);
+        try std.testing.expectEqualStrings(case[1], matches[0].section.id);
+    }
 }
 
 test "truncateUtf8 keeps characters whole" {
