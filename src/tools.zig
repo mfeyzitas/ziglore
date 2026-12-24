@@ -161,9 +161,23 @@ fn showStd(arena: Allocator, docs: *const Docs, found: std_index.Lookup) !Result
         docs.std_index.writeRoot(&out.writer) catch return error.OutOfMemory;
     }
     const full = out.written();
-    const text = langref.truncateUtf8(full, max_result_bytes);
-    if (text.len == full.len) return .{ .text = full };
-    return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n[Cut: the first {d} of {d} bytes are shown. Use search_std to find the other members of {s}, then show with the full name of one member.]", .{ text, text.len, full.len, found.name }) };
+    if (full.len <= max_result_bytes) return .{ .text = full };
+
+    const text = full[0 .. std.mem.findScalarLast(u8, full[0..max_result_bytes], '\n') orelse 0];
+    var cut: Writer.Allocating = .init(arena);
+    writeCut(&cut.writer, found, text, full.len) catch return error.OutOfMemory;
+    return .{ .text = cut.written() };
+}
+
+/// Writes `text`, the start of a result that is too long, and how to get the rest.
+fn writeCut(out: *Writer, found: std_index.Lookup, text: []const u8, full_len: usize) Writer.Error!void {
+    try out.print("{s}\n\n[Cut: the first {d} of {d} bytes are shown. ", .{ text, text.len, full_len });
+    if (found.decl) |decl| if (decl.namespace == null) {
+        try out.writeAll("The source is at ");
+        try std_index.writeLocation(out, decl.target.?);
+        return out.writeAll(" in the standard library.]");
+    };
+    try out.print("Use search_std to find the other members of {s}, then show with the full name of one member.]", .{found.name});
 }
 
 /// Removes each `(...)`, so that `std.ArrayList(u8).append(gpa, 1)` gives the name of
@@ -379,6 +393,26 @@ test "a cut list of members says how to find the others" {
     const text = try showFrom(arena, source, "std.big");
     try std.testing.expect(text.len < max_result_bytes + 300);
     try std.testing.expectStringEndsWith(text, " bytes are shown. Use search_std to find the other members of std.big, then show with the full name of one member.]");
+}
+
+test "a cut function names its source, and a cut enum keeps its members" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body = try manyLines(arena, "    call({d});\n");
+    const function = try showFrom(arena, try std.mem.concatWithSentinel(arena, u8, &.{ "\npub fn long() void {\n", body, "}" }, 0), "std.long");
+    try std.testing.expect(function.len < max_result_bytes + 300);
+    // The cut is at the end of a line.
+    try std.testing.expect(std.mem.find(u8, function, ");\n\n[Cut: ") != null);
+    try std.testing.expectStringEndsWith(function, " bytes are shown. The source is at std.zig:2 in the standard library.]");
+
+    const tags = try manyLines(arena, "    tag_{d},\n");
+    const large_enum = try showFrom(arena, try std.mem.concatWithSentinel(arena, u8, &.{ "pub const Code = enum {\n", tags, "    pub fn text() void {}\n};" }, 0), "std.Code");
+    try std.testing.expect(large_enum.len < max_result_bytes);
+    try std.testing.expect(std.mem.find(u8, large_enum, "    tag_0,\n") != null);
+    try std.testing.expect(std.mem.find(u8, large_enum, " more fields are not shown. Use show with the full name of a field.\n") != null);
+    try std.testing.expectStringEndsWith(large_enum, "Public members:\n    pub fn text() void\n");
 }
 
 test "bad arguments are tool errors, and an unknown tool is null" {

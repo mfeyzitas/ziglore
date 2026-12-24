@@ -551,10 +551,14 @@ fn typeFunctionResult(decl: *const Decl) ?Node.Index {
 /// The `///` lines before a declaration, without the slashes.
 fn docComment(arena: Allocator, decl: *const Decl) Allocator.Error![]const u8 {
     const tree = &decl.file.tree;
-    const end = tree.firstToken(decl.node);
-    var start = end;
-    while (start > 0 and tree.tokenTag(start - 1) == .doc_comment) start -= 1;
-    return joinDocTokens(arena, tree, start, end);
+    return joinDocTokens(arena, tree, firstDocToken(tree, decl.node), tree.firstToken(decl.node));
+}
+
+/// The first `///` line before `node`, or the start of `node` if there is none.
+fn firstDocToken(tree: *const Ast, node: Node.Index) Ast.TokenIndex {
+    var token = tree.firstToken(node);
+    while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
+    return token;
 }
 
 /// The `//!` lines at the start of a file or container, without the slashes.
@@ -702,16 +706,33 @@ pub fn writeDecl(out: *Writer, name: []const u8, decl: *const Decl) Writer.Error
     try writeMembers(out, namespace);
 }
 
+/// Less than `show` prints, so that the public members of an enum with thousands of
+/// tags still fit.
+const max_field_bytes = 35_000;
+
 fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
     const tree = &namespace.file.tree;
     var buffer: [2]Node.Index = undefined;
     var has_fields = false;
+    var fields_start: usize = 0;
+    var hidden_fields: usize = 0;
     for (containerMembers(tree, &buffer, namespace.node)) |member| {
         if (tree.fullContainerField(member) == null) continue;
+        const start = tree.tokenStart(firstDocToken(tree, member));
+        // Fields have no declarations between them, so this is the size of those before.
+        if (!has_fields) fields_start = start;
+        if (start - fields_start > max_field_bytes) {
+            hidden_fields += 1;
+            continue;
+        }
         if (!has_fields) try out.writeAll("\nFields:\n");
         has_fields = true;
         try writeFieldSource(out, tree, member, "    ");
         try out.writeAll(",\n");
+    }
+
+    if (hidden_fields != 0) {
+        try out.print("    {d} more fields are not shown. Use show with the full name of a field.\n", .{hidden_fields});
     }
 
     var has_members = false;
@@ -729,8 +750,7 @@ fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
 
 /// Writes the doc comment and the source of a field.
 fn writeFieldSource(out: *Writer, tree: *const Ast, field: Node.Index, indent: []const u8) Writer.Error!void {
-    var token = tree.firstToken(field);
-    while (token > 0 and tree.tokenTag(token - 1) == .doc_comment) token -= 1;
+    var token = firstDocToken(tree, field);
     while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
         try out.print("{s}{s}\n", .{ indent, mem.trimEnd(u8, tree.tokenSlice(token), "\r") });
     }
