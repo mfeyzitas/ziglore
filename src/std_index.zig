@@ -1199,6 +1199,47 @@ test "the location of a file is the file and not its import" {
     }
 }
 
+test "@This, deprecated names, inherited doc comments and long values" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{
+        .{
+            "std.zig",
+            \\pub fn List(comptime T: type) type {
+            \\    return struct {
+            \\        pub const Self = @This();
+            \\        pub fn append(_: T) void {}
+            \\    };
+            \\}
+            \\/// Deprecated; there is no other name.
+            \\pub const old = @import("old.zig");
+            \\pub const go = impl.go;
+            \\const impl = struct {
+            \\    /// Starts everything.
+            \\    pub fn go() void {}
+            \\};
+            \\pub const long = "
+            ++ @as([200]u8, @splat('x')) ++ "\";",
+        },
+        .{ "old.zig", "pub fn run() void {}" },
+    } });
+
+    const append = index.find("std.List.append").?;
+    try std.testing.expectEqual(append, index.find("std.List.Self.append").?);
+
+    const run = index.find("std.old.run").?;
+    const listed = for (index.entries) |entry| {
+        if (entry.decl == run) break entry.name;
+    } else "nothing";
+    try std.testing.expectEqualStrings("std.old.run", listed);
+
+    try std.testing.expectEqualStrings("Starts everything.", index.find("std.go").?.doc);
+
+    var out: Writer.Allocating = .init(arena.allocator());
+    try writeSignature(&out.writer, index.find("std.long").?);
+    try std.testing.expectEqualStrings("pub const long = \"" ++ @as([142]u8, @splat('x')) ++ " ...", out.written());
+}
+
 test "search prefers names, then short and current ones" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
