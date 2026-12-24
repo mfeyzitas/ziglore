@@ -81,6 +81,7 @@ fn searchLangref(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap)
     const query = nonEmptyString(arguments, "query") orelse return missing("query");
     const limit = parseLimit(arguments) orelse return invalid_limit;
 
+    if (docs.langref_problem) |problem| return noLangref(arena, problem);
     const matches = try docs.langref.search(arena, query, limit);
     if (matches.len == 0) return .{
         .text = try std.fmt.allocPrint(arena, "No section of the Zig {s} language reference matches \"{s}\".", .{ docs.zig_version, query }),
@@ -132,6 +133,8 @@ fn show(arena: Allocator, docs: *const Docs, arguments: json.ObjectMap) !Result 
         return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n[Cut: the first {d} of {d} bytes are shown. Use show with the full name of one member.]", .{ text, text.len, full.len }) };
     }
 
+    // A name in std cannot be a section, so the missing sections do not matter for it.
+    if (docs.langref_problem) |problem| if (!std.mem.startsWith(u8, name, "std.")) return noLangref(arena, problem);
     const id = std.mem.cutPrefix(u8, name, langref_prefix) orelse name;
     const section = docs.langref.find(id) orelse return .{
         .text = try std.fmt.allocPrint(arena, "Nothing is named \"{s}\". Use search_std or search_langref to find the name.", .{name}),
@@ -156,6 +159,14 @@ fn writeSection(out: *Writer, docs: *const Docs, section: *const langref.Section
         try out.splatByteAll(' ', (subsection.level - section.level - 1) * 2);
         try out.print("- {s}{s} ({s})\n", .{ langref_prefix, subsection.id, subsection.title });
     }
+}
+
+/// An error and not an empty result, which would say that Zig has no such feature.
+fn noLangref(arena: Allocator, problem: []const u8) !Result {
+    return .{
+        .text = try std.fmt.allocPrint(arena, "The language reference of this Zig installation is not available: {s}. search_std, and show for names that start with std., still work.", .{problem}),
+        .is_error = true,
+    };
 }
 
 const invalid_limit: Result = .{
@@ -255,4 +266,29 @@ test "bad arguments are tool errors, and an unknown tool is null" {
         try expectCall("search_langref", arguments, .{ .text = "limit must be an integer from 1 to 50", .is_error = true });
     }
     try expectCall("nope", "{}", null);
+}
+
+test "without a language reference only its tools report an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+    docs.langref = .{ .sections = &.{} };
+    docs.langref_problem = "no doc/langref.html near /z/lib";
+
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "search_langref", "{\"query\":\"defer\"}", true },
+        .{ "show", "{\"name\":\"langref:defer\"}", true },
+        .{ "show", "{\"name\":\"defer\"}", true },
+        .{ "show", "{\"name\":\"std.nope\"}", false },
+        .{ "show", "{\"name\":\"std.Io.Reader.read\"}", false },
+        .{ "search_std", "{\"query\":\"append\"}", false },
+    };
+    for (cases) |case| {
+        const arguments = try json.parseFromSliceLeaky(json.Value, arena, case[1], .{});
+        const result = (try call(arena, &docs, case[0], arguments.object)).?;
+        const names_the_cause = std.mem.find(u8, result.text, "not available: no doc/langref.html near /z/lib") != null;
+        try std.testing.expectEqual(case[2], names_the_cause);
+        if (names_the_cause) try std.testing.expect(result.is_error);
+    }
 }
