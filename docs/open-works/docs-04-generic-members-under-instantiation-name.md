@@ -1,7 +1,7 @@
 # Members of 17 generic types are listed under the name of one instantiation
 
 - Severity: medium
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:197-232` (`nameEverything`), `src/std_index.zig:251-260` (`priorityOf`)
 
 ## Problem
@@ -91,3 +91,18 @@ The name of the definition is the true one, and its doc comment says "Deprecated
 The priority order is applied only inside one namespace (`new_entries`). A name in
 a namespace that the queue visits earlier still wins. Check the 17 cases above after
 the change. This was not tested.
+
+## Resolution
+
+A constant whose value is a call has a new, lowest priority, and it is used only when the
+whole library has no other name for the namespace. So the order of files and namespaces
+does not matter. All 227 entries of the 17 namespaces moved to a generic type, for
+example `std.crypto.auth.hmac.Hmac.update`. No other entry changed its name, and the
+number of entries is the same.
+
+A deprecated generic type wins over a use of it: the 53 members of the managed list are
+now `std.array_list.Managed.*` and not `std.json.Array.*`. The name says what the type
+is, and its doc comment says that it is deprecated.
+
+`HmacSha256 create` still finds no entry with both words, because the members are listed
+once. `show std.crypto.auth.hmac.sha2.HmacSha256.create` works.

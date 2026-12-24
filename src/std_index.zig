@@ -236,10 +236,9 @@ fn Builder(comptime Loader: type) type {
             var next: usize = 0;
             // Several names can reach one namespace, and its members are listed only under
             // the first. The order decides which: `std.ArrayList` must win over the
-            // deprecated `std.ArrayListAligned`. So a deprecated name is used only if the
-            // whole library has no other.
-            var deprecated: std.ArrayList(Entry) = .empty;
-            var next_deprecated: usize = 0;
+            // deprecated `std.ArrayListAligned`, and `Hmac` over `HmacMd5 = Hmac(Md5)`. So
+            // the weaker names are used only if the whole library has no other.
+            var deferred: std.ArrayList(Entry) = .empty;
 
             while (true) {
                 while (next < queue.items.len) : (next += 1) {
@@ -253,17 +252,28 @@ fn Builder(comptime Loader: type) type {
                         }
                     }
                     for (new_entries) |entry| {
-                        if (entry.decl.namespace != null and isDeprecated(entry.decl)) try deprecated.append(b.arena, entry);
+                        if (entry.decl.namespace == null) continue;
+                        switch (priorityOf(entry.decl)) {
+                            .direct, .alias, .generic_wrapper => {},
+                            .deprecated, .instantiation => try deferred.append(b.arena, entry),
+                        }
                     }
                 }
-                if (next_deprecated == deprecated.items.len) return;
-                const entry = deprecated.items[next_deprecated];
-                next_deprecated += 1;
+                const entry = nextDeferred(deferred.items) orelse return;
                 const child = entry.decl.namespace.?;
-                if (child.name != null) continue;
                 child.name = entry.name;
                 try queue.append(b.arena, child);
             }
+        }
+
+        /// The first entry with the best priority whose namespace still has no name.
+        fn nextDeferred(deferred: []const Entry) ?Entry {
+            for ([_]Priority{ .deprecated, .instantiation }) |priority| {
+                for (deferred) |entry| {
+                    if (entry.decl.namespace.?.name == null and priorityOf(entry.decl) == priority) return entry;
+                }
+            }
+            return null;
         }
 
         /// Creates the entries for the public members of `namespace`, which has a name.
@@ -281,12 +291,18 @@ fn Builder(comptime Loader: type) type {
             return b.entries.items[first..];
         }
 
-        const Priority = enum { direct, alias, generic_wrapper, deprecated };
+        /// How well a name describes the namespace that it reaches, best first. A deprecated
+        /// generic type is still the definition, and an instantiation is only a use of one.
+        const Priority = enum { direct, alias, generic_wrapper, deprecated, instantiation };
 
         fn priorityOf(decl: *const Decl) Priority {
+            const target = decl.target.?;
+            if (initExpression(target)) |init| {
+                var call_buffer: [1]Node.Index = undefined;
+                if (target.file.tree.fullCall(&call_buffer, init) != null) return .instantiation;
+            }
             if (isDeprecated(decl)) return .deprecated;
             // The namespace belongs to another function: `return Aligned(T, null)`.
-            const target = decl.target.?;
             if (typeFunctionResult(target)) |result| {
                 var buffer: [2]Node.Index = undefined;
                 if (target.file.tree.fullContainerDecl(&buffer, result) == null) return .generic_wrapper;
@@ -1079,6 +1095,49 @@ test "an alias of a function has the signature of the function" {
         \\}
         \\
     );
+}
+
+test "members are listed under the generic type and not under a use of it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const HmacMd5 = Hmac(u8);
+        \\pub const Strings = lists.Managed(u8);
+        \\pub const Only = Private(u8);
+        \\pub fn Hmac(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn update() void {}
+        \\    };
+        \\}
+        \\fn Private(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub fn run() void {}
+        \\    };
+        \\}
+        \\pub const lists = struct {
+        \\    /// Deprecated.
+        \\    pub fn Managed(comptime T: type) type {
+        \\        return struct {
+        \\            items: []T,
+        \\            pub fn append() void {}
+        \\        };
+        \\    }
+        \\};
+    }} });
+    for ([_][2][]const u8{
+        .{ "std.HmacMd5.update", "std.Hmac.update" },
+        .{ "std.Strings.append", "std.lists.Managed.append" },
+        .{ "std.Only.run", "std.Only.run" },
+    }) |case| {
+        const decl = index.find(case[0]).?;
+        const listed = for (index.entries) |entry| {
+            if (entry.decl == decl) break entry.name;
+        } else "nothing";
+        try std.testing.expectEqualStrings(case[1], listed);
+    }
 }
 
 test "search prefers names, then short and current ones" {
