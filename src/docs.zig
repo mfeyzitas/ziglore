@@ -15,13 +15,20 @@ pub const Docs = struct {
     /// belongs to the active compiler. Everything is allocated in `arena`.
     pub fn load(arena: Allocator, io: Io) !Docs {
         const env = try zigEnv(arena, io);
-        const html = try readLangref(arena, io, env.lib_dir);
-        var std_dir = try Io.Dir.cwd().openDir(io, env.std_dir, .{});
+        const langref = try loadLangref(arena, io, env.lib_dir);
+        var std_dir = Io.Dir.cwd().openDir(io, env.std_dir, .{}) catch |err| {
+            std.log.err("cannot open {s}: {t}", .{ env.std_dir, err });
+            return err;
+        };
         defer std_dir.close(io);
+        const std_index = StdIndex.build(arena, DirLoader{ .io = io, .dir = std_dir }) catch |err| {
+            std.log.err("cannot index {s}: {t}", .{ env.std_dir, err });
+            return err;
+        };
         return .{
             .zig_version = env.version,
-            .langref = try .parse(arena, html),
-            .std_index = try .build(arena, DirLoader{ .io = io, .dir = std_dir }),
+            .langref = langref,
+            .std_index = std_index,
         };
     }
 
@@ -93,12 +100,19 @@ const langref_paths = [_][]const u8{
     "../../doc/langref.html",
 };
 
-fn readLangref(arena: Allocator, io: Io, lib_dir: []const u8) ![]const u8 {
+fn loadLangref(arena: Allocator, io: Io, lib_dir: []const u8) !Langref {
     for (langref_paths) |relative| {
         const path = try std.fs.path.join(arena, &.{ lib_dir, relative });
-        return Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
+        const html = Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => continue,
-            else => return err,
+            else => {
+                std.log.err("cannot read {s}: {t}", .{ path, err });
+                return err;
+            },
+        };
+        return Langref.parse(arena, html) catch |err| {
+            std.log.err("cannot parse {s}: {t}", .{ path, err });
+            return err;
         };
     }
     std.log.err("no doc/langref.html near {s}", .{lib_dir});

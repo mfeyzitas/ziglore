@@ -1,7 +1,7 @@
 # Failure messages do not say which file or which cause
 
 - Severity: low
-- Status: open
+- Status: fixed
 - Location: `src/docs.zig:19` (open `std_dir`), `src/docs.zig:99-102` (read `langref.html`), `src/docs.zig:23` (parse), `src/main.zig:14`, `src/main.zig:28`
 
 ## Problem
@@ -68,3 +68,27 @@ shows an error although nothing is wrong with the server.
 - In `main`, catch the result of `rpc.serve`. For `error.WriteFailed`, read
   `out.err`: treat `error.BrokenPipe` as a normal end (exit code 0, no message) and
   log other causes by name. For `error.ReadFailed`, log `in.err`.
+
+## Resolution
+
+`Docs.load` logs the path together with the error for each file and directory that it
+uses. `main` logs the cause that the stdin reader or stdout writer stored, and treats
+`BrokenPipe` on stdout as a normal end with exit code 0.
+
+Two cases differ from the text above:
+
+- Case 6 closes stdout before the start, which gives `NotOpenForWriting` and is still
+  an error. `BrokenPipe` is the case of a client that exits while the server runs.
+- A `std_dir` without `std.zig` had the same problem (`error: StdNotFound`) and now
+  names the directory too.
+
+There is no unit test, because the test runner counts each logged error as a failure.
+All cases were checked with the reproduction above, for example:
+
+```
+error: cannot open <std_dir>: FileNotFound
+error: cannot write to stdout: NotOpenForWriting
+error: cannot read stdin: IsDir
+```
+
+The cases 2 to 4 are no longer errors since `server-04-missing-langref-stops-everything.md`.

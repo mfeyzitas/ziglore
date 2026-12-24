@@ -25,7 +25,20 @@ pub fn main(init: std.process.Init) !void {
     var out_buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
 
-    try rpc.serve(init.gpa, &docs, &in.interface, &out.interface);
+    rpc.serve(init.gpa, &docs, &in.interface, &out.interface) catch |err| switch (err) {
+        // The interfaces report only that they failed. The files know the cause.
+        error.ReadFailed => {
+            std.log.err("cannot read stdin: {t}", .{in.err.?});
+            return err;
+        },
+        error.WriteFailed => {
+            // A client that exits without closing stdin first is a normal end.
+            if (out.err.? == error.BrokenPipe) return;
+            std.log.err("cannot write to stdout: {t}", .{out.err.?});
+            return err;
+        },
+        else => return err,
+    };
 }
 
 test "the version from build.zig.zon is a valid semantic version" {
