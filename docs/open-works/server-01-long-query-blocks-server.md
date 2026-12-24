@@ -1,7 +1,7 @@
 # A long query blocks the server, and the reply ignores the size cap
 
 - Severity: medium
-- Status: open
+- Status: fixed
 - Location: `src/tools.zig:81`, `src/tools.zig:99` (no length check on `query`), `src/tools.zig:86`, `src/tools.zig:104`, `src/tools.zig:137`, `src/rpc.zig:128` (the input is copied into the reply)
 
 ## Problem
@@ -66,6 +66,17 @@ context window of the model.
   input schemas.
 - In the three messages that quote the input, quote at most about 100 bytes of it
   (`langref.truncateUtf8` does this already).
+
+## Resolution
+
+`call` in `src/tools.zig` rejects a `query` or a `name` above 200 bytes with an
+`isError` result that states the length and the limit, and the input schemas have
+`maxLength`. The replies "No ... matches" and "Nothing is named" therefore quote at
+most 200 bytes. A separate limit on the number of words is not necessary: 200 bytes
+hold at most 100 words, and the slowest such query took 0.1 s in a ReleaseSafe build.
+
+Not changed here: "Unknown tool" in `src/rpc.zig` still quotes the whole name. The
+size of a message limits it, and it costs no computation.
 
 ## The script
 

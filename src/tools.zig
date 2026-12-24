@@ -11,6 +11,10 @@ const std_index = @import("std_index.zig");
 const default_limit = 10;
 const max_limit = 50;
 
+/// The time of a search grows with the length of the query, and replies quote the
+/// argument. The longest name in the standard library has 105 bytes.
+const max_argument_bytes = 200;
+
 /// Keeps one result from filling the context window of the model.
 const max_result_bytes = 40_000;
 
@@ -25,7 +29,7 @@ pub const definitions = .{
         .inputSchema = .{
             .type = "object",
             .properties = .{
-                .query = .{ .type = "string", .description = "Words to look for, for example: errdefer" },
+                .query = .{ .type = "string", .maxLength = max_argument_bytes, .description = "Words to look for, for example: errdefer" },
                 .limit = .{ .type = "integer", .minimum = 1, .maximum = max_limit, .default = default_limit },
             },
             .required = .{"query"},
@@ -38,7 +42,7 @@ pub const definitions = .{
         .inputSchema = .{
             .type = "object",
             .properties = .{
-                .query = .{ .type = "string", .description = "Words or part of a name, for example: ArrayList append" },
+                .query = .{ .type = "string", .maxLength = max_argument_bytes, .description = "Words or part of a name, for example: ArrayList append" },
                 .limit = .{ .type = "integer", .minimum = 1, .maximum = max_limit, .default = default_limit },
             },
             .required = .{"query"},
@@ -51,7 +55,7 @@ pub const definitions = .{
         .inputSchema = .{
             .type = "object",
             .properties = .{
-                .name = .{ .type = "string", .description = "For example: std.ArrayList.append or langref:errdefer" },
+                .name = .{ .type = "string", .maxLength = max_argument_bytes, .description = "For example: std.ArrayList.append or langref:errdefer" },
             },
             .required = .{"name"},
         },
@@ -70,7 +74,15 @@ const Name = enum { search_langref, search_std, show };
 
 /// Runs a tool. Returns null if there is no tool with that name.
 pub fn call(arena: Allocator, docs: *const Docs, name: []const u8, arguments: json.ObjectMap) error{OutOfMemory}!?Result {
-    return switch (std.meta.stringToEnum(Name, name) orelse return null) {
+    const tool = std.meta.stringToEnum(Name, name) orelse return null;
+    for ([_][]const u8{ "query", "name" }) |key| {
+        const value = arguments.get(key) orelse continue;
+        if (value == .string and value.string.len > max_argument_bytes) return .{
+            .text = try std.fmt.allocPrint(arena, "{s} is too long: {d} bytes, and the limit is {d}. Use a few words or one name.", .{ key, value.string.len, max_argument_bytes }),
+            .is_error = true,
+        };
+    }
+    return switch (tool) {
         .search_langref => try searchLangref(arena, docs, arguments),
         .search_std => try searchStd(arena, docs, arguments),
         .show => try show(arena, docs, arguments),
@@ -255,4 +267,23 @@ test "bad arguments are tool errors, and an unknown tool is null" {
         try expectCall("search_langref", arguments, .{ .text = "limit must be an integer from 1 to 50", .is_error = true });
     }
     try expectCall("nope", "{}", null);
+}
+
+test "a long argument is rejected and not quoted" {
+    const longest: [max_argument_bytes]u8 = @splat('z');
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "search_langref", "query" }, .{ "search_std", "query" }, .{ "show", "name" },
+    };
+    for (cases) |case| {
+        const tool, const key = case;
+        var arguments_buffer: [300]u8 = undefined;
+        var expected_buffer: [100]u8 = undefined;
+        try expectCall(tool, try std.fmt.bufPrint(&arguments_buffer, "{{\"{s}\":\"{s}z\"}}", .{ key, longest }), .{
+            .text = try std.fmt.bufPrint(&expected_buffer, "{s} is too long: 201 bytes, and the limit is 200. Use a few words or one name.", .{key}),
+            .is_error = true,
+        });
+    }
+    try expectCall("search_std", "{\"query\":\"" ++ longest ++ "\"}", .{
+        .text = "No public declaration in the Zig 0.0.0 standard library matches \"" ++ longest ++ "\".",
+    });
 }
