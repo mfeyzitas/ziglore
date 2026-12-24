@@ -224,6 +224,9 @@ fn toText(arena: Allocator, html: []const u8) ![]const u8 {
 /// renderer never writes a break when it sees one. It records the strongest break
 /// since the last text, and writes that before the next text. So nested blocks and
 /// trailing whitespace cannot produce extra blank lines.
+///
+/// A row of a table must stay on one line. So inside a cell each line break becomes
+/// `<br>`, as is usual in Markdown, and each line of a code block becomes inline code.
 const Renderer = struct {
     out: *Writer.Allocating,
     pending: Break = .none,
@@ -233,11 +236,17 @@ const Renderer = struct {
     /// Nested inline code elements produce one pair of backticks.
     code_depth: usize = 0,
     list_depth: usize = 0,
+    /// For each open list, the number of its next item, or 0 if it has no numbers.
+    /// Lists that are nested deeper than this get no numbers.
+    next_numbers: [8]usize = @splat(0),
+    in_cell: bool = false,
+    /// The address of the open link, or empty if it stays inside the document.
+    link: []const u8 = "",
 
     /// Ordered by strength.
     const Break = enum { none, space, line, paragraph };
 
-    const Tag = enum { p, figure, figcaption, div, dl, table, aside, caption, ul, ol, li, dt, dd, tr, td, th, br, pre, code, kbd, samp };
+    const Tag = enum { p, figure, figcaption, div, dl, table, aside, caption, ul, ol, li, dt, dd, tr, td, th, br, pre, code, kbd, samp, a };
 
     fn render(r: *Renderer, html: []const u8) Writer.Error!void {
         var rest = html;
@@ -265,14 +274,26 @@ const Renderer = struct {
             .p, .figure, .figcaption, .div, .dl, .table, .aside, .caption => r.requestBreak(.paragraph),
             .ul, .ol => {
                 r.requestBreak(if (r.list_depth > 1 or (r.list_depth == 1 and !closing)) .line else .paragraph);
-                if (closing) r.list_depth -|= 1 else r.list_depth += 1;
+                if (closing) {
+                    r.list_depth -|= 1;
+                } else {
+                    if (r.list_depth < r.next_numbers.len) r.next_numbers[r.list_depth] = @intFromBool(kind == .ol);
+                    r.list_depth += 1;
+                }
             },
             .li => {
                 r.requestBreak(.line);
                 if (!closing) {
                     try r.flushBreak();
                     try r.out.writer.splatByteAll(' ', (r.list_depth -| 1) * 2);
-                    try r.marker("- ");
+                    const depth = r.list_depth -| 1;
+                    if (depth < r.next_numbers.len and r.next_numbers[depth] != 0) {
+                        try r.out.writer.print("{d}", .{r.next_numbers[depth]});
+                        try r.marker(". ");
+                        r.next_numbers[depth] += 1;
+                    } else {
+                        try r.marker("- ");
+                    }
                 }
             },
             .dt, .br => r.requestBreak(.line),
@@ -289,22 +310,31 @@ const Renderer = struct {
                 }
             },
             .td, .th => if (closing) {
+                r.in_cell = false;
                 r.after_marker = false;
                 r.pending = .space;
             } else {
                 try r.flushBreak();
                 try r.marker("| ");
+                r.in_cell = true;
             },
             .pre => if (closing) {
                 r.in_pre = false;
+                if (r.in_cell) {
+                    // Drops the line break at the end of the block.
+                    r.pending = .none;
+                    try r.out.writer.writeByte('`');
+                    return r.requestBreak(.paragraph);
+                }
                 if (!mem.endsWith(u8, r.out.written(), "\n")) try r.out.writer.writeByte('\n');
                 try r.out.writer.writeAll("```");
                 r.requestBreak(.paragraph);
             } else {
                 r.requestBreak(.paragraph);
                 try r.flushBreak();
-                try r.out.writer.writeAll("```\n");
                 r.in_pre = true;
+                if (r.in_cell) return r.marker("`");
+                try r.out.writer.writeAll("```\n");
             },
             .code, .kbd, .samp => if (closing) {
                 r.code_depth -|= 1;
@@ -316,14 +346,23 @@ const Renderer = struct {
                 }
                 r.code_depth += 1;
             },
+            // Links inside the document are left out, because `show` accepts their text.
+            .a => if (!closing) {
+                _, const href = mem.cut(u8, source, "href=\"") orelse return;
+                if (mem.startsWith(u8, href, "http")) r.link, _ = mem.cut(u8, href, "\"") orelse return;
+            } else if (r.link.len != 0) {
+                // Not through `flushBreak`: a break that is pending belongs after the address.
+                try r.out.writer.print(" ({s})", .{r.link});
+                r.link = "";
+            },
         }
     }
 
     fn text(r: *Renderer, source: []const u8) Writer.Error!void {
         var rest = source;
         while (rest.len > 0) {
-            if (!r.in_pre and std.ascii.isWhitespace(rest[0])) {
-                r.requestBreak(.space);
+            if ((!r.in_pre or r.in_cell) and std.ascii.isWhitespace(rest[0])) {
+                r.requestBreak(if (r.in_pre and rest[0] == '\n') .line else .space);
                 rest = rest[1..];
                 continue;
             }
@@ -346,6 +385,9 @@ const Renderer = struct {
             r.after_marker = false;
         }
         if (r.out.written().len == 0) return;
+        if (r.in_cell and @backingInt(r.pending) >= @backingInt(Break.line)) {
+            return r.out.writer.writeAll(if (r.in_pre) "`<br>`" else "<br>");
+        }
         try r.out.writer.writeAll(switch (r.pending) {
             .none => "",
             .space => " ",
@@ -414,6 +456,48 @@ test "lists, definitions and tables" {
     try expectText("<p>a</p><ul>\n<li>\n<p>one</p></li>\n<li>two<ul><li>deep</li></ul></li></ul><p>b</p>", "a\n\n- one\n\n- two\n  - deep\n\nb");
     try expectText("<dl><dt>Robust</dt><dd>Is correct.</dd>\n<dt>Fast</dt><dd>Is quick.</dd></dl>", "Robust: Is correct.\nFast: Is quick.");
     try expectText("<table><tr>\n<th>Name</th>\n<th>Use</th>\n</tr><tr><td><code>u8</code></td><td>byte</td></tr></table>", "| Name | Use |\n| `u8` | byte |");
+}
+
+test "a table row is one line, also with code blocks and lists in its cells" {
+    try expectText(
+        \\<table><tr><td>Add</td><td><pre><code>a + b
+        \\a += b</code></pre></td><td>
+        \\  <ul>
+        \\    <li><a href="#Integers">Integers</a></li>
+        \\    <li>Floats</li>
+        \\  </ul>
+        \\</td><td>Same as:
+        \\  <pre><code>
+        \\{
+        \\    x;
+        \\
+        \\}
+        \\</code></pre>
+        \\</td></tr><tr><td><p>one</p><p>two</p></td><td></td></tr></table><pre>a
+        \\  b</pre>
+    ,
+        \\| Add | `a + b`<br>`a += b` | - Integers<br>- Floats | Same as:<br>`{`<br>`x;`<br>`}` |
+        \\| one<br>two |  |
+        \\
+        \\```
+        \\a
+        \\  b
+        \\```
+    );
+}
+
+test "ordered lists have numbers" {
+    try expectText(
+        "<ol><li>one<ul><li>x</li></ul></li><li>two<ol><li>y</li></ol></li><li>three</li></ol><ul><li>z</li></ul>",
+        "1. one\n  - x\n2. two\n  1. y\n3. three\n\n- z",
+    );
+}
+
+test "external links keep their address" {
+    try expectText(
+        "<p>See <a href=\"https://z.org/a#b\">\n the <kbd>-I</kbd> flag </a> and <a href=\"#Floats\">Floats</a>, <a>this</a>.</p>",
+        "See the `-I` flag (https://z.org/a#b) and Floats, this.",
+    );
 }
 
 test "sections, lookup and subsections" {
