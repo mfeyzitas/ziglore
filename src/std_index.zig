@@ -899,6 +899,7 @@ const SearchLoader = struct {
         \\pub const names = struct {
         \\    pub fn Original() void {}
         \\    pub fn get() void {}
+        \\    pub fn print() void {}
         \\    pub fn string() void {}
         \\    /// How to do it with a string, in a few words.
         \\    pub fn first() void {}
@@ -952,7 +953,7 @@ test "search order" {
         // The member wins over the type that contains the same letters.
         .{ "Allocator alloc", "std.mem.Allocator.alloc", "std.mem.Allocator" },
         // `std` is not a match for "stdout", although it is the start of it.
-        .{ "print to stdout", "std.File.stdout", "std.names.third" },
+        .{ "print to stdout", "std.File.stdout", "std.names.print" },
         // A name that does not exist leads to a similar one through its parts.
         .{ "File.getStdOut", "std.File.stdout", "std.names.get" },
     };

@@ -216,7 +216,7 @@ test "search_langref" {
 
 test "search_std" {
     try expectCall("search_std",
-        \\{"query":"dynamic value","limit":1}
+        \\{"query":"json value","limit":1}
     , .{ .text =
         \\std.json.Value (union, json/dynamic.zig:1)
         \\    pub const Value = @import("json/dynamic.zig").Value

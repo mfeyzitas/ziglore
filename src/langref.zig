@@ -487,6 +487,28 @@ test "search finds the words in the name of a builtin" {
     }
 }
 
+test "a long section does not win only because it repeats a word" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const langref: Langref = try .parse(arena.allocator(),
+        \\<main><h2 id="long">Long</h2>loop loop loop loop loop loop loop loop loop loop
+        \\<h2 id="short">Short</h2>loop loop loop loop loop label
+        \\<h2 id="other">Other</h2>nothing</main>
+    );
+    const matches = try langref.search(arena.allocator(), "loop label", 1);
+    try std.testing.expectEqualStrings("short", matches[0].section.id);
+}
+
+test "the excerpt is the line of the rarest word, cut to a readable length" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const filler: [300]u8 = @splat('x');
+    const langref: Langref = try .parse(arena.allocator(), "<main><h2 id=\"a\">A</h2><p>common</p><p>scarcely " ++ filler ++
+        "</p><h2 id=\"b\">B</h2>common</main>");
+    const matches = try langref.search(arena.allocator(), "common scarcely", 1);
+    try std.testing.expectEqualStrings("scarcely " ++ filler[0..231], matches[0].excerpt);
+}
+
 test "truncateUtf8 keeps characters whole" {
     try std.testing.expectEqualStrings("a", truncateUtf8("a—b", 3));
     try std.testing.expectEqualStrings("a—", truncateUtf8("a—b", 4));

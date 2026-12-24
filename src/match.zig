@@ -201,6 +201,7 @@ test "fitName prefers whole words, then starts, then other places" {
     }
     try std.testing.expectEqual(Fit{ .kind = .start, .quality = 1, .bytes = 0b1110000 }, fitName("HashMap", "map"));
     try std.testing.expectEqual(Fit{}, fitName("HashMap", "tree"));
+    try std.testing.expectEqual(Fit{}, fitName("to", "together"));
 
     const covered = fitName("Allocator", "allocator").bytes;
     try std.testing.expect(!fitName("Allocator", "alloc").addsTo(covered));
