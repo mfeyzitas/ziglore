@@ -113,6 +113,12 @@ pub const StdIndex = struct {
         return found;
     }
 
+    /// Like `writeDecl`, for `std` itself, which is a file and not a declaration.
+    pub fn writeRoot(index: StdIndex, out: *Writer) Writer.Error!void {
+        try out.print("std (file, {s})\n", .{index.root.file.path});
+        try writeMembers(out, index.root);
+    }
+
     /// Returns up to `limit` declarations, best first. Names count most, and the words
     /// may be in any part of the name or in the doc comment. If no declaration has
     /// all the words, those with the most words are returned.
@@ -940,7 +946,7 @@ test "writeDecl" {
 }
 
 /// A library with only the files that one test needs.
-const TestFiles = struct {
+pub const TestFiles = struct {
     files: []const struct { []const u8, [:0]const u8 },
 
     pub fn read(loader: TestFiles, _: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
