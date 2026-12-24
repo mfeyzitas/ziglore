@@ -60,6 +60,7 @@ on-disk index, support for several Zig versions at once.
 | `src/docs.zig` | Run `zig env`, find and load the documentation |
 | `src/tools.zig` | Tool definitions, argument checks, text output |
 | `src/langref.zig` | HTML to sections, HTML to text, search |
+| `src/match.zig` | How a word of a query fits a name or a text, for both searches |
 | `src/std_index.zig` | Walk `std`, parse, collect declarations, search |
 
 ## Steps

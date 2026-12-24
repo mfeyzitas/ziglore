@@ -1,7 +1,7 @@
 # The tests still pass when ranking, naming or `@This()` is broken
 
 - Severity: medium
-- Status: open
+- Status: partly fixed (search is done; see Resolution)
 - Location: `src/std_index.zig:824-844` (search test), `src/std_index.zig:735-763` (names test), `src/tools.zig:205-217` (`search_std` test), `src/langref.zig:413-417` and `src/langref.zig:447-461` (list and search tests)
 
 ## Problem
@@ -88,3 +88,25 @@ break another, and nothing reports it. The `@This()` case is the base of every
 - The cut of a long value in a signature (`src/std_index.zig:538`): add one
   constant with a value above 160 bytes to `TestLoader`.
 - `src/tools.zig:207`: use a query whose 2 words both match, for example `json value`.
+
+## Resolution
+
+Search. The new ranking of docs-02 replaced the scoring rules in the table. The rules
+that exist now have tests, and each test was seen to fail with its rule removed:
+
+| Rule | Test |
+|---|---|
+| Deprecated name, depth, type before function, complete name, rare word, old name | "search order" in `src/std_index.zig`, one case for each |
+| One result for each declaration | "search lists a declaration once, under the best name" |
+| Whole word before start of a word before other places, abbreviations | "fitName prefers whole words, ..." in `src/match.zig` |
+| Cap on the count of a word in a section | "a long section does not win only because ..." in `src/langref.zig` |
+| Choice and length of the excerpt | "the excerpt is the line of the rarest word, ..." |
+
+"Same case" has no test, because case has no effect on the order now. The competing
+declarations are in `SearchLoader`, a separate library, so `TestLoader` did not change.
+The two tests that passed for the wrong reason are corrected: "search order" replaces
+the first, and `search_std` in `src/tools.zig` uses two words that both match.
+
+Not part of this change, and done on other branches: `@This()`, names that only a
+deprecated name reaches, the doc comment of an alias target, and the cut of a long
+value (`fix/answers`); the list depth in the Renderer (`fix/server`).

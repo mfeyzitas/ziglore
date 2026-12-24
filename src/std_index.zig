@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Node = std.zig.Ast.Node;
 const Writer = std.Io.Writer;
+const match = @import("match.zig");
 
 const log = std.log.scoped(.std_index);
 
@@ -74,7 +75,7 @@ pub const Lookup = struct {
 
 pub const Match = struct {
     entry: *const Entry,
-    score: i64,
+    score: f32,
 };
 
 pub const StdIndex = struct {
@@ -119,20 +120,35 @@ pub const StdIndex = struct {
         try writeMembers(out, index.root);
     }
 
-    /// Returns up to `limit` declarations, best first. Names count most, and the words
-    /// may be in any part of the name or in the doc comment. If no declaration has
-    /// all the words, those with the most words are returned.
+    /// Returns up to `limit` different declarations, best first, each under its best name.
+    ///
+    /// Each word of the query adds its rarity times how well it matches a declaration.
+    /// So a word such as "to" or `std`, which matches almost everywhere, adds almost
+    /// nothing and needs no stop list, and no word is required to match.
     pub fn search(index: StdIndex, arena: Allocator, query: []const u8, limit: usize) ![]const Match {
-        var matches: std.ArrayList(Match) = .empty;
-        var most_terms: usize = 1;
-        for (index.entries) |*entry| {
-            const matched, const score = scoreEntry(entry, query);
-            if (matched < most_terms) continue;
-            if (matched > most_terms) {
-                most_terms = matched;
-                matches.clearRetainingCapacity();
+        const scoring: Scoring = .{
+            .entries = index.entries,
+            .totals = try arena.alloc(f32, index.entries.len),
+            .covered = try arena.alloc(u64, index.entries.len),
+            .fits = try arena.alloc(match.Fit, index.entries.len),
+        };
+        @memset(scoring.totals, 0);
+        @memset(scoring.covered, 0);
+
+        for (try match.queryWords(arena, query)) |word| {
+            var rest = word;
+            while (!scoring.add(rest)) {
+                // No name contains it. It may come from an older version, such as
+                // `getStdOut`, and then "get" and "StdOut" lead to the current name.
+                const head, rest = match.cutFirstPart(rest) orelse break;
+                _ = scoring.add(head);
             }
-            try matches.append(arena, .{ .entry = entry, .score = score });
+        }
+
+        var matches: std.ArrayList(Match) = .empty;
+        for (index.entries, scoring.totals, scoring.covered) |*entry, total, covered| {
+            if (total == 0) continue;
+            try matches.append(arena, .{ .entry = entry, .score = total * entryWeight(entry, covered) });
         }
         mem.sort(Match, matches.items, {}, struct {
             fn better(_: void, a: Match, b: Match) bool {
@@ -140,7 +156,16 @@ pub const StdIndex = struct {
                 return mem.lessThan(u8, a.entry.name, b.entry.name);
             }
         }.better);
-        return matches.items[0..@min(limit, matches.items.len)];
+        // A second name for the same declaration would only take a place of the limit.
+        var different: std.ArrayList(Match) = .empty;
+        next: for (matches.items) |candidate| {
+            if (different.items.len == limit) break;
+            for (different.items) |better| {
+                if (better.entry.decl.target == candidate.entry.decl.target) continue :next;
+            }
+            try different.append(arena, candidate);
+        }
+        return different.items;
     }
 };
 
@@ -152,62 +177,76 @@ fn getQuoted(namespace: *const Namespace, name: []const u8) ?*Decl {
     return namespace.members.get(quoted);
 }
 
-/// Returns how many words of `query` match, and how well.
-fn scoreEntry(entry: *const Entry, query: []const u8) struct { usize, i64 } {
-    const path, const last = if (mem.findScalarLast(u8, entry.name, '.')) |dot|
-        .{ entry.name[0..dot], entry.name[dot + 1 ..] }
-    else
-        .{ "", entry.name };
+/// A word in a doc comment often says little about the declaration itself.
+const doc_weight = 0.2;
 
-    var matched: usize = 0;
-    var score: i64 = 0;
-    var terms = mem.tokenizeAny(u8, query, ". ()\t\r\n");
-    while (terms.next()) |term| {
-        const term_score: i64 = if (mem.eql(u8, last, term))
-            110
-        else if (std.ascii.eqlIgnoreCase(last, term))
-            100
-        else if (std.ascii.startsWithIgnoreCase(last, term))
-            50
-        else if (std.ascii.findIgnoreCase(last, term) != null)
-            40
-        else if (hasSegment(path, term))
-            35
-        else if (std.ascii.findIgnoreCase(path, term) != null)
-            15
-        else if (std.ascii.findIgnoreCase(entry.decl.doc, term) != null)
-            10
-        else
-            continue;
-        matched += 1;
-        score += term_score;
+/// The scores of all entries while the words of a query are added one by one.
+const Scoring = struct {
+    entries: []const Entry,
+    totals: []f32,
+    /// The bytes of the last name that the words so far cover.
+    covered: []u64,
+    /// The fit of the current word.
+    fits: []match.Fit,
+
+    /// Returns whether any name contains `word`.
+    fn add(scoring: Scoring, word: []const u8) bool {
+        var in_name = false;
+        var count: usize = 0;
+        var abbreviation_count: usize = 0;
+        for (scoring.entries, scoring.covered, scoring.fits) |entry, *covered, *fit| {
+            const path, const last = mem.cutScalarLast(u8, entry.name, '.').?;
+            fit.* = match.fitName(last, word);
+            if (!fit.addsTo(covered.*)) fit.* = .{};
+            covered.* |= fit.bytes;
+
+            const in_path = fitPath(path, word);
+            if (in_path.quality > fit.quality) fit.* = in_path;
+            if (fit.kind != .none) in_name = true;
+            if (fit.quality < doc_weight and match.findWord(entry.decl.doc, 0, word) != null) {
+                fit.* = .{ .kind = .start, .quality = doc_weight };
+            }
+            switch (fit.kind) {
+                .none => {},
+                .abbreviation => abbreviation_count += 1,
+                .inside, .start => count += 1,
+            }
+        }
+
+        for (scoring.totals, scoring.fits) |*total, fit| {
+            if (fit.kind == .none) continue;
+            // `std` is in every name. As an abbreviation of "stdout" it must not make
+            // that word common, nor get the high weight of a rare word itself.
+            const matching = if (fit.kind == .abbreviation) abbreviation_count + count else count;
+            total.* += fit.quality * match.rarity(scoring.entries.len, matching);
+        }
+        return in_name;
     }
-    if (isSpelledOut(last, query)) score += 100;
+};
+
+/// The best fit of `word` in one of the names of `path`.
+fn fitPath(path: []const u8, word: []const u8) match.Fit {
+    var best: match.Fit = .{};
+    var names = mem.splitScalar(u8, path, '.');
+    while (names.next()) |name| {
+        var fit = match.fitName(name, word);
+        fit.quality *= match.coverageWeight(name, fit.bytes);
+        if (fit.quality > best.quality) best = fit;
+    }
+    return best;
+}
+
+/// What counts for a declaration no matter which word matched.
+fn entryWeight(entry: *const Entry, covered: u64) f32 {
+    var weight = match.coverageWeight(entry.decl.name, covered);
     // Short names are what most users look for; std.os.linux and std.c are deep and large.
-    score -= 3 * @as(i64, @intCast(mem.countScalar(u8, entry.name, '.')));
-    if (isDeprecated(entry.decl)) score -= 40;
-    return .{ matched, score };
-}
-
-/// Whether the words of `query` in sequence give `name`: "read file" for `readFile`,
-/// and "array list" for `array_list`.
-fn isSpelledOut(name: []const u8, query: []const u8) bool {
-    var rest = name;
-    for (query) |byte| {
-        if (byte == '_' or std.ascii.isWhitespace(byte)) continue;
-        rest = mem.trimStart(u8, rest, "_");
-        if (rest.len == 0 or std.ascii.toLower(rest[0]) != std.ascii.toLower(byte)) return false;
-        rest = rest[1..];
-    }
-    return rest.len == 0;
-}
-
-fn hasSegment(path: []const u8, term: []const u8) bool {
-    var segments = mem.splitScalar(u8, path, '.');
-    while (segments.next()) |segment| {
-        if (std.ascii.eqlIgnoreCase(segment, term)) return true;
-    }
-    return false;
+    const depth: f32 = @floatFromInt(mem.countScalar(u8, entry.name, '.'));
+    weight *= 1 - 0.07 * @min(depth, 10);
+    // The type `std.mem.Allocator` is a better start than a function `allocator`.
+    if (entry.decl.namespace != null) weight *= 1.1;
+    // Only a tie-break: a query with the exact deprecated name must still find it.
+    if (isDeprecated(entry.decl)) weight *= 0.9;
+    return weight;
 }
 
 fn isDeprecated(decl: *const Decl) bool {
@@ -1240,7 +1279,126 @@ test "@This, deprecated names, inherited doc comments and long values" {
     try std.testing.expectEqualStrings("pub const long = \"" ++ @as([142]u8, @splat('x')) ++ " ...", out.written());
 }
 
-test "search prefers names, then short and current ones" {
+/// A library in which several declarations compete for the same query.
+const SearchLoader = struct {
+    const source =
+        \\pub const list = struct {
+        \\    pub const add = List.add;
+        \\    pub const Reexport = names.Original;
+        \\};
+        \\pub const heap = struct {
+        \\    pub const allocator = 1;
+        \\    /// Deprecated; use the other one.
+        \\    pub fn pageSize() void {}
+        \\};
+        \\pub const mem = struct {
+        \\    pub const Allocator = struct {
+        \\        pub fn alloc() void {}
+        \\    };
+        \\    pub fn splitScalar() void {}
+        \\};
+        \\pub const Deep = struct {
+        \\    pub const List = struct {
+        \\        pub fn insert() void {}
+        \\    };
+        \\};
+        \\pub const BigList = struct {
+        \\    pub fn append() void {}
+        \\    pub fn addSlice() void {}
+        \\};
+        \\pub const List = struct {
+        \\    pub fn append() void {}
+        \\    pub fn add() void {}
+        \\    /// Puts a string at a position.
+        \\    pub fn insert() void {}
+        \\};
+        \\pub const process = struct {
+        \\    pub fn pageSize() void {}
+        \\};
+        \\pub const names = struct {
+        \\    pub fn Original() void {}
+        \\    pub fn get() void {}
+        \\    pub fn print() void {}
+        \\    pub fn string() void {}
+        \\    /// How to do it with a string, in a few words.
+        \\    pub fn first() void {}
+        \\    /// How to print a string to a file.
+        \\    pub fn second() void {}
+        \\    /// A string to print.
+        \\    pub fn third() void {}
+        \\};
+        \\pub const File = struct {
+        \\    pub fn stdout() void {}
+        \\};
+    ;
+
+    pub fn read(_: SearchLoader, _: Allocator, path: []const u8) Allocator.Error!?[:0]const u8 {
+        return if (mem.eql(u8, path, "std.zig")) source else null;
+    }
+};
+
+fn expectBetter(index: StdIndex, query: []const u8, better: []const u8, worse: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const matches = try index.search(arena.allocator(), query, 100);
+    try std.testing.expectEqualStrings(better, matches[0].entry.name);
+    for (matches) |candidate| {
+        if (mem.eql(u8, candidate.entry.name, worse)) return;
+    }
+    return error.TestCompetitorNotFound;
+}
+
+test "search order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), SearchLoader{});
+
+    // In each case one rule decides, and without it the second name wins.
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        // A type wins over a value, in any case.
+        .{ "allocator", "std.mem.Allocator", "std.heap.allocator" },
+        // A current declaration wins over a deprecated one.
+        .{ "pageSize", "std.process.pageSize", "std.heap.pageSize" },
+        // A short name wins over a deep one.
+        .{ "insert", "std.List.insert", "std.Deep.List.insert" },
+        // A name that the query explains completely wins.
+        .{ "add", "std.List.add", "std.BigList.addSlice" },
+        .{ "List append", "std.List.append", "std.BigList.append" },
+        // A rare word wins over a common one.
+        .{ "split string", "std.mem.splitScalar", "std.names.string" },
+        // Common words do not hide the name, and no word is required.
+        .{ "how do I append to a List", "std.List.append", "std.names.first" },
+        .{ "std.List(u8).append", "std.List.append", "std.BigList.append" },
+        // The member wins over the type that contains the same letters.
+        .{ "Allocator alloc", "std.mem.Allocator.alloc", "std.mem.Allocator" },
+        // `std` is not a match for "stdout", although it is the start of it.
+        .{ "print to stdout", "std.File.stdout", "std.names.print" },
+        // A name that does not exist leads to a similar one through its parts.
+        .{ "File.getStdOut", "std.File.stdout", "std.names.get" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("query: {s}\n", .{case[0]});
+        try expectBetter(index, case[0], case[1], case[2]);
+    }
+}
+
+test "search lists a declaration once, under the best name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), SearchLoader{});
+
+    // The limit counts different declarations.
+    const matches = try index.search(arena.allocator(), "List add", 2);
+    try std.testing.expectEqual(2, matches.len);
+    try std.testing.expectEqualStrings("std.List.add", matches[0].entry.name);
+    try std.testing.expectEqualStrings("std.BigList.addSlice", matches[1].entry.name);
+    // An alias is not hidden if the query asks for it.
+    const alias = try index.search(arena.allocator(), "Reexport", 10);
+    try std.testing.expectEqual(1, alias.len);
+    try std.testing.expectEqualStrings("std.list.Reexport", alias[0].entry.name);
+}
+
+test "search finds names and doc comments" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const index: StdIndex = try .build(arena.allocator(), TestLoader{});
@@ -1258,6 +1416,7 @@ test "search prefers names, then short and current ones" {
         const matches = try index.search(arena.allocator(), case[0], 1);
         try std.testing.expectEqualStrings(case[1], matches[0].entry.name);
     }
-    try std.testing.expectEqual(0, (try index.search(arena.allocator(), "zebra", 5)).len);
-    try std.testing.expectEqual(0, (try index.search(arena.allocator(), " . ", 5)).len);
+    for ([_][]const u8{ "zebra", " . ", "_", "zebra_crossing" }) |query| {
+        try std.testing.expectEqual(0, (try index.search(arena.allocator(), query, 5)).len);
+    }
 }
