@@ -458,6 +458,13 @@ test "lists, definitions and tables" {
     try expectText("<table><tr>\n<th>Name</th>\n<th>Use</th>\n</tr><tr><td><code>u8</code></td><td>byte</td></tr></table>", "| Name | Use |\n| `u8` | byte |");
 }
 
+test "the end of a list restores the indentation of the outer one" {
+    try expectText(
+        "<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul><p>d</p><ul><li>e</li></ul>",
+        "- a\n  - b\n- c\n\nd\n\n- e",
+    );
+}
+
 test "a table row is one line, also with code blocks and lists in its cells" {
     try expectText(
         \\<table><tr><td>Add</td><td><pre><code>a + b

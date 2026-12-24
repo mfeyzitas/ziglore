@@ -301,10 +301,79 @@ test "notifications and empty input get no response" {
     , "");
 }
 
+test "tools/list describes every tool" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs: Docs = try .forTesting(arena);
+    var out: Writer.Allocating = .init(arena);
+    try handle(arena, &docs,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{
+    ++ test_meta ++ "}}", &out.writer);
+
+    const Response = struct {
+        id: u32,
+        result: struct {
+            resultType: []const u8,
+            ttlMs: u32,
+            cacheScope: []const u8,
+            tools: []const struct {
+                name: []const u8,
+                description: []const u8,
+                inputSchema: struct { type: []const u8, properties: json.Value, required: []const []const u8 },
+            },
+        },
+    };
+    const response = try json.parseFromSliceLeaky(Response, arena, out.written(), .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("complete", response.result.resultType);
+    try std.testing.expectEqualStrings("public", response.result.cacheScope);
+    const expected = [_]struct { []const u8, []const u8 }{
+        .{ "search_langref", "query" },
+        .{ "search_std", "query" },
+        .{ "show", "name" },
+    };
+    try std.testing.expectEqual(expected.len, response.result.tools.len);
+    for (expected, response.result.tools) |e, tool| {
+        try std.testing.expectEqualStrings(e[0], tool.name);
+        try std.testing.expectEqualStrings("object", tool.inputSchema.type);
+        try std.testing.expectEqual(1, tool.inputSchema.required.len);
+        try std.testing.expectEqualStrings(e[1], tool.inputSchema.required[0]);
+        try std.testing.expect(tool.inputSchema.properties.object.contains(e[1]));
+    }
+}
+
+test "a mistake in a tool call is a result with isError" {
+    try expectOutput(
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{},
+    ++ test_meta ++ "}}\n",
+        \\{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","content":[{"type":"text","text":"Missing argument: name (a string that is not empty)"}],"isError":true,
+    ++ test_server_info ++ "}}\n");
+}
+
+test "a message that is too long gets an error and does not end the server" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const docs: Docs = try .forTesting(arena.allocator());
+    const too_long: [100]u8 = @splat('x');
+    var input: Reader = .fixed(too_long ++ "\n[]\n" ++ too_long);
+    // The capacity of this buffer is the longest message.
+    var buffer: [40]u8 = undefined;
+    var in = input.limited(.unlimited, &buffer);
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try serve(std.testing.allocator, &docs, &in.interface, &out.writer);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Message too long"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Expected a JSON object"}}
+        \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Message too long"}}
+        \\
+    , out.written());
+}
+
 /// A writer that records, each time it is flushed, how many bytes the server holds.
 const MemoryProbe = struct {
     gpa: std.testing.FailingAllocator,
-    held: [4]usize = undefined,
+    held: [6]usize = undefined,
     flushes: usize = 0,
     writer: Writer,
 
@@ -323,15 +392,18 @@ test "each response is flushed, and the memory of a large request is released" {
     const docs: Docs = try .forTesting(arena.allocator());
     // Deep nesting needs the most memory for its size, also if the parser then fails.
     const large: [100_000]u8 = @splat('[');
-    var in: Reader = .fixed(large ++ "\n[]\n" ++ large ++ "\n[]\n");
+    // The last but one is too long for the buffer, which is answered in another place.
+    var input: Reader = .fixed(large ++ "\n[]\n" ++ large ++ "\n[]\n" ++ large ++ large ++ "\n[]\n");
+    var in_buffer: [large.len + 1]u8 = undefined;
+    var in = input.limited(.unlimited, &in_buffer);
     var buffer: [256]u8 = undefined;
     var probe: MemoryProbe = .{
         .gpa = .init(std.testing.allocator, .{}),
         .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = MemoryProbe.drain } },
     };
-    try serve(probe.gpa.allocator(), &docs, &in, &probe.writer);
+    try serve(probe.gpa.allocator(), &docs, &in.interface, &probe.writer);
 
-    try std.testing.expectEqual(4, probe.flushes);
+    try std.testing.expectEqual(6, probe.flushes);
     // Otherwise the messages are too small to show anything.
     try std.testing.expect(probe.held[0] > 2 * max_retained_bytes);
     try std.testing.expect(probe.held[1] <= max_retained_bytes + 1024);

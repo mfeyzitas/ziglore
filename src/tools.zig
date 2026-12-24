@@ -292,3 +292,73 @@ test "without a language reference only its tools report an error" {
         if (names_the_cause) try std.testing.expect(result.is_error);
     }
 }
+
+test "the smallest and the largest limit are accepted" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const docs: Docs = try .forTesting(arena);
+    for ([_][]const u8{ "search_langref", "search_std" }) |tool| {
+        for ([_]i64{ 1, max_limit }) |limit| {
+            var arguments: json.ObjectMap = .empty;
+            try arguments.put(arena, "query", .{ .string = "read" });
+            try arguments.put(arena, "limit", .{ .integer = limit });
+            try std.testing.expect(!(try call(arena, &docs, tool, arguments)).?.is_error);
+        }
+    }
+}
+
+test "show indents the subsections of subsections" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+    docs.langref = try .parse(arena,
+        \\<main><h2 id="a">A</h2><h3 id="b">B</h3><h4 id="c">C</h4><h3 id="d">D</h3></main>
+    );
+    var arguments: json.ObjectMap = .empty;
+    try arguments.put(arena, "name", .{ .string = "langref:a" });
+    const result = (try call(arena, &docs, "show", arguments)).?;
+    try std.testing.expect(std.mem.endsWith(u8, result.text,
+        \\
+        \\- langref:b (B)
+        \\  - langref:c (C)
+        \\- langref:d (D)
+        \\
+    ));
+}
+
+/// A standard library with one function that is larger than one result may be.
+const LargeLoader = struct {
+    source: [:0]const u8,
+
+    pub fn read(loader: LargeLoader, _: Allocator, _: []const u8) Allocator.Error!?[:0]const u8 {
+        return loader.source;
+    }
+};
+
+test "show cuts a large declaration and a large section, and says so" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var docs: Docs = try .forTesting(arena);
+
+    const line = "    call(0123456789);\n";
+    var source: Writer.Allocating = .init(arena);
+    try source.writer.writeAll("pub fn large() void {\n");
+    try source.writer.splatBytesAll(line, 2 * max_result_bytes / line.len);
+    try source.writer.writeAll("}\n");
+    docs.std_index = try .build(arena, LargeLoader{ .source = try arena.dupeSentinel(u8, source.written(), 0) });
+    docs.langref = try .parse(arena, try std.mem.concat(arena, u8, &.{ "<main><h2 id=\"large\">Large</h2><pre>", source.written(), "</pre></main>" }));
+
+    for ([_][]const u8{ "std.large", "langref:large" }) |name| {
+        var arguments: json.ObjectMap = .empty;
+        try arguments.put(arena, "name", .{ .string = name });
+        const text = (try call(arena, &docs, "show", arguments)).?.text;
+        try std.testing.expect(text.len > max_result_bytes / 2);
+        // The rest is the heading and the message about the cut.
+        try std.testing.expect(text.len < max_result_bytes + 1000);
+        const start_of_last_line = std.mem.findScalarLast(u8, text, '\n').? + 1;
+        try std.testing.expectEqual(null, std.mem.find(u8, line, text[start_of_last_line..]));
+    }
+}
