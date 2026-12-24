@@ -114,7 +114,7 @@ fn writeMatch(out: *Writer, match: std_index.Match) Writer.Error!void {
     try out.print("{s} ({s}, ", .{ match.entry.name, std_index.kind(decl) });
     try std_index.writeLocation(out, decl.target.?);
     try out.writeAll(")\n    ");
-    try std_index.writeSignature(out, decl);
+    try std_index.writeUsage(out, decl);
     try out.writeByte('\n');
     const summary = std_index.firstLine(decl.doc);
     if (summary.len != 0) try out.print("    {s}\n", .{summary});

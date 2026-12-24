@@ -613,6 +613,21 @@ pub fn writeSignature(out: *Writer, decl: *const Decl) Writer.Error!void {
     try out.writeAll(" ...");
 }
 
+/// Like `writeSignature`, but for the alias of a function it writes how to call it: the
+/// signature of the function, with the name of the alias.
+pub fn writeUsage(out: *Writer, decl: *const Decl) Writer.Error!void {
+    const target = decl.target.?;
+    const tree = &target.file.tree;
+    var fn_buffer: [1]Node.Index = undefined;
+    const function = tree.fullFnProto(&fn_buffer, target.node) orelse return writeSignature(out, decl);
+    const source = tree.getNodeSource(function.ast.proto_node);
+    const name_token = function.name_token.?;
+    const name_start = tree.tokenStart(name_token) - tree.tokenStart(tree.firstToken(function.ast.proto_node));
+    try writeOneLine(out, source[0..name_start]);
+    try out.print(" {s}", .{decl.name});
+    try writeOneLine(out, source[name_start + tree.tokenSlice(name_token).len ..]);
+}
+
 /// Joins the lines of `source` with spaces and drops the lines that are comments.
 fn writeOneLine(out: *Writer, source: []const u8) Writer.Error!void {
     var lines = mem.tokenizeScalar(u8, source, '\n');
@@ -689,7 +704,7 @@ fn writeMembers(out: *Writer, namespace: *const Namespace) Writer.Error!void {
         if (!has_members) try out.writeAll("\nPublic members:\n");
         has_members = true;
         try out.writeAll("    ");
-        try writeSignature(out, member);
+        try writeUsage(out, member);
         const summary = firstLine(member.doc);
         if (summary.len != 0) try out.print("  // {s}", .{summary});
         try out.writeByte('\n');
@@ -1024,6 +1039,46 @@ test "names of fields and members need no quotes" {
     try std.testing.expectEqual(findField(namespace, "enum"), findField(namespace, "@\"enum\""));
     // The fields of a tuple have no names, only types.
     try std.testing.expectEqual(null, findField(index.find("std.Pair").?.namespace.?, "u8"));
+}
+
+test "an alias of a function has the signature of the function" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const index: StdIndex = try .build(arena.allocator(), TestFiles{ .files = &.{.{
+        "std.zig",
+        \\pub const start = impl.begin;
+        \\pub const List = impl.List;
+        \\pub const limit = impl.limit;
+        \\pub const impl = struct {
+        \\    pub inline fn begin(a: u8) void {
+        \\        _ = a;
+        \\    }
+        \\    pub fn List(comptime T: type) type {
+        \\        return struct { item: T };
+        \\    }
+        \\    pub const limit = 1;
+        \\};
+    }} });
+    for ([_][2][]const u8{
+        .{ "std.start", "pub inline fn start(a: u8) void" },
+        .{ "std.List", "pub fn List(comptime T: type) type" },
+        .{ "std.limit", "pub const limit = impl.limit" },
+        .{ "std.impl.begin", "pub inline fn begin(a: u8) void" },
+    }) |case| {
+        var out: Writer.Allocating = .init(arena.allocator());
+        try writeUsage(&out.writer, index.find(case[0]).?);
+        try std.testing.expectEqualStrings(case[1], out.written());
+    }
+    // `show` of the alias still says that it is one.
+    try expectDecl(index, "std.start",
+        \\std.start (function, std.zig:5)
+        \\Alias: pub const start = impl.begin
+        \\
+        \\pub inline fn begin(a: u8) void {
+        \\    _ = a;
+        \\}
+        \\
+    );
 }
 
 test "search prefers names, then short and current ones" {
