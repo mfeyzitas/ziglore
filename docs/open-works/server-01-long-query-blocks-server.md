@@ -73,7 +73,7 @@ context window of the model.
 `isError` result that states the length and the limit, and the input schemas have
 `maxLength`. The replies "No ... matches" and "Nothing is named" therefore quote at
 most 200 bytes. A separate limit on the number of words is not necessary: 200 bytes
-hold at most 100 words, and the slowest such query took 0.1 s in a ReleaseSafe build.
+hold at most 100 words, and the slowest such query takes about 0.2 s in a ReleaseSafe build.
 
 Not changed here: "Unknown tool" in `src/rpc.zig` still quotes the whole name. The
 size of a message limits it, and it costs no computation.

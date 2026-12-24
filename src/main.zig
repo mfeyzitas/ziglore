@@ -36,6 +36,7 @@ test {
     // Tests in other files run only if the file is referenced from a test here.
     _ = @import("docs.zig");
     _ = @import("langref.zig");
+    _ = @import("match.zig");
     _ = @import("rpc.zig");
     _ = @import("std_index.zig");
     _ = @import("tools.zig");

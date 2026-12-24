@@ -1,7 +1,7 @@
 # `search_std`: one extra word replaces the good results with unrelated ones
 
 - Severity: medium
-- Status: open
+- Status: fixed
 - Location: `src/std_index.zig:98-109` (only the entries with the most matched words stay), `src/std_index.zig:129` (the words), `src/std_index.zig:131-146` (each word is a plain substring; all words have equal weight)
 
 ## Problem
@@ -90,3 +90,33 @@ same:
 
 This was not tested. Check it against the 7 cases of the present test and the
 queries above.
+
+## Resolution
+
+`search` in `src/std_index.zig` now adds up, for each word of the query, its rarity
+times how well it fits the declaration. No entry is removed for the number of matched
+words. The rules for the fit are in `src/match.zig`:
+
+- A word fits at the start of a word in a name best, and words start at capitals and
+  after underscores. "arraylist" fits `ArrayList` and `array_list`.
+- A word that begins with a word of the name counts half: "directory" and `Dir`.
+- A name that the query explains completely wins: `append` before `appendSlice`.
+- A word that no name contains loses its first part until the rest fits, so the old
+  name `getStdOut` leads to `std.Io.File.stdout`.
+
+All queries of this issue have the answer in the first 3 results, except
+`format string`. Its answer is `std.fmt`, and neither the name nor the documentation
+has one of the two words.
+
+132 queries with an expected answer were measured. 62 were written before the change,
+and 70 after the design was finished. One constant (deprecated names) and the rule for
+old names were adjusted after the second set was run.
+
+| Queries | First 3 before | First 3 after | First 10 before | First 10 after |
+|---|---|---|---|---|
+| 62, written before | 39 | 55 | 43 | 58 |
+| 70, written after | 51 | 58 | 55 | 62 |
+
+The queries that still fail need a synonym (`int to string`, `compare strings`,
+`absolute value`), or their words are only in a doc comment (`square root`,
+`password hash`). The last kind became worse, because words in names count more now.
