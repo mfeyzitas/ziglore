@@ -1,7 +1,7 @@
 # ziglore
 
-An MCP server that gives AI coding assistants the documentation of the Zig version
-installed on your machine.
+An MCP server, written in Zig, that gives AI coding assistants the documentation of
+the Zig version installed on your machine.
 
 Zig changes its language and standard library between versions, so a model often
 suggests APIs that no longer exist. ziglore answers from the files of your own
@@ -61,8 +61,34 @@ claude mcp add --scope user ziglore -- "$PWD/zig-out/bin/ziglore"
 claude mcp get ziglore
 ```
 
-The second command shows whether the server connects. For other clients, configure a
-stdio server that runs the executable without arguments.
+The second command shows whether the server connects.
+
+## Use with other clients
+
+Configure a stdio server that runs the executable without arguments. Many clients use
+a JSON block like this one; the location of the file and the exact keys depend on the
+client.
+
+```json
+{
+  "mcpServers": {
+    "ziglore": {
+      "command": "/absolute/path/to/ziglore/zig-out/bin/ziglore"
+    }
+  }
+}
+```
+
+## Tell the agent to use it
+
+An agent can still write Zig from memory. To prevent that, add a rule to the
+instruction file of your project, such as `CLAUDE.md` or `AGENTS.md`:
+
+```markdown
+Before you write Zig code, use `search_std` or `search_langref` of the ziglore MCP
+server to check that an API exists in the installed Zig version. Use `show` to read
+its signature and source.
+```
 
 ## How it works
 
